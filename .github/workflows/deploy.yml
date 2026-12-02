@@ -86,7 +86,7 @@ jobs:
         working-directory: infra
 
       - name: cdk synth (no credentials needed)
-        run: cdk synth --app "npx ts-node --prefer-ts-exts src/app.ts" --quiet
+        run: cdk synth --app "npx tsx src/app.ts" --quiet
         working-directory: infra
         env:
           CDK_DEFAULT_ACCOUNT: "000000000000"
@@ -130,13 +130,13 @@ jobs:
         run: npm install -g aws-cdk
 
       - name: cdk bootstrap (idempotent, safe to run every time)
-        run: cdk bootstrap --app "npx ts-node --prefer-ts-exts src/app.ts" --require-approval never
+        run: cdk bootstrap --app "npx tsx src/app.ts" --require-approval never
         working-directory: infra
 
       - name: cdk deploy
         run: >
           cdk deploy PitchOrDieStack
-          --app "npx ts-node --prefer-ts-exts src/app.ts"
+          --app "npx tsx src/app.ts"
           --require-approval never
           --outputs-file cdk-outputs.json
         working-directory: infra
