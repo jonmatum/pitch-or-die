@@ -146,3 +146,28 @@ jobs:
           url=$(jq -r '.PitchOrDieStack.SiteUrl' infra/cdk-outputs.json)
           echo "Deployed to: $url"
           echo "SITE_URL=$url" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: set up python for screenshots
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: install playwright
+        run: |
+          pip install playwright
+          playwright install chromium --with-deps
+
+      - name: regenerate screenshots
+        run: |
+          url=$(jq -r '.PitchOrDieStack.SiteUrl' infra/cdk-outputs.json)
+          # wait for CloudFront propagation
+          sleep 15
+          python3 scripts/screenshot.py --url "$url" --out docs/screenshots
+
+      - name: commit updated screenshots
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add docs/screenshots/
+          git diff --cached --quiet || git commit -m "chore(screenshots): regenerate after deploy [skip ci]"
+          git push

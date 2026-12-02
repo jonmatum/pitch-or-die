@@ -1,0 +1,44 @@
+# Regenerate README screenshots on demand.
+# Trigger manually from the Actions tab or run locally:
+#   python3 scripts/screenshot.py
+
+name: screenshots
+
+on:
+  workflow_dispatch:
+    inputs:
+      url:
+        description: "App URL to screenshot (defaults to live CloudFront)"
+        required: false
+        default: "https://dpf6c76babhxc.cloudfront.net"
+
+permissions:
+  contents: write
+
+jobs:
+  capture:
+    name: capture screenshots
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: install playwright
+        run: |
+          pip install playwright
+          playwright install chromium --with-deps
+
+      - name: run screenshot script
+        run: python3 scripts/screenshot.py --url "${{ inputs.url }}" --out docs/screenshots
+
+      - name: commit screenshots
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add docs/screenshots/
+          git diff --cached --quiet && echo "no changes" && exit 0
+          git commit -m "chore(screenshots): regenerate from ${{ inputs.url }} [skip ci]"
+          git push
