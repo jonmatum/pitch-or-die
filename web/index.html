@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Pitch or Die: The Impossible Startup</title>
+  <meta name="description" content="Pitch a ridiculous startup to a ruthless AI investor. Sixty seconds. One crisis. Built on Amazon Nova 2.5 Sonic for the AWS re:Invent 2026 Builder Hackathon.">
+  <meta name="theme-color" content="#0B1020">
+  <meta property="og:title" content="Pitch or Die: The Impossible Startup">
+  <meta property="og:description" content="One ridiculous idea. One ruthless investor. Sixty seconds to become a millionaire.">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Press+Start+2P&family=VT323&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+  <div class="bg-stars" aria-hidden="true"></div>
+  <div class="bg-sun" aria-hidden="true"></div>
+  <div class="bg-grid" aria-hidden="true"></div>
+  <div class="flash" id="flash" aria-hidden="true"></div>
+
+  <div class="crisis" id="crisis" role="alert" hidden>
+    <div class="crisis__tag">BREAKING NEWS - MARKET CRISIS</div>
+    <p class="crisis__text" id="crisis-text"></p>
+    <p class="crisis__move">YOUR MOVE, FOUNDER.</p>
+  </div>
+
+  <main class="cabinet">
+    <header class="marquee">
+      <h1 class="logo">PITCH <span>OR</span> DIE</h1>
+      <p class="logo-sub">THE IMPOSSIBLE STARTUP</p>
+      <div class="badges">
+        <span class="badge badge--mode" id="mode-badge" title="The investor is scripted until the Nova 2.5 Sonic backend is connected.">DEMO MODE</span>
+        <span class="badge badge--live" id="live-badge">LIVE NEGOTIATION</span>
+      </div>
+    </header>
+
+    <section class="panel startup" aria-labelledby="startup-label">
+      <p class="label" id="startup-label">YOUR STARTUP</p>
+      <h2 class="startup__name" id="startup-name">---</h2>
+      <p class="startup__tagline" id="startup-tagline">Insert coin to receive an impossible idea.</p>
+      <p class="startup__goal">GOAL: CONVINCE THE INVESTOR TO GIVE YOU <strong>$1,000,000</strong></p>
+    </section>
+
+    <section class="stats" aria-label="Game status">
+      <div class="panel stat">
+        <p class="label">TIME REMAINING</p>
+        <p class="stat__value stat__value--time" id="timer">01:00</p>
+      </div>
+      <div class="panel stat">
+        <p class="label">CURRENT OFFER</p>
+        <p class="stat__value stat__value--offer" id="offer">$0</p>
+        <p class="stat__sub" id="equity">EQUITY: --</p>
+      </div>
+      <div class="panel stat">
+        <p class="label">INVESTOR INTEREST</p>
+        <div class="meter" id="meter" role="meter" aria-valuemin="0" aria-valuemax="100" aria-valuenow="30" aria-label="Investor interest"></div>
+        <p class="stat__sub" id="interest-reason">WAITING...</p>
+      </div>
+    </section>
+
+    <section class="stage">
+      <div class="panel avatar" id="avatar-panel">
+        <p class="label">THE INVESTOR</p>
+        <div class="avatar__frame">
+          <canvas id="avatar" width="32" height="32" aria-label="Pixel art investor wearing sunglasses" role="img"></canvas>
+        </div>
+        <p class="avatar__name">MR. MOGUL</p>
+      </div>
+
+      <div class="stage__right">
+        <div class="panel caption" aria-live="polite" aria-atomic="true">
+          <p class="label">INVESTOR SAYS</p>
+          <p class="caption__text" id="caption">...</p>
+        </div>
+        <div class="panel terminal">
+          <p class="label">TOOL CALLS (MODEL TO GAME)</p>
+          <ul class="terminal__log" id="tool-log" aria-live="off"></ul>
+        </div>
+      </div>
+    </section>
+
+    <form class="pitch" id="pitch-form" autocomplete="off">
+      <label class="sr-only" for="pitch-input">Your pitch</label>
+      <input class="pitch__input" id="pitch-input" type="text" maxlength="240"
+             placeholder="Type your pitch and press Enter (voice arrives with Nova 2.5 Sonic)" disabled>
+      <button class="btn" id="pitch-send" type="submit" disabled>PITCH</button>
+    </form>
+
+    <footer class="controls">
+      <button class="btn btn--ghost" id="new-btn" type="button">NEW STARTUP [N]</button>
+      <button class="btn btn--ghost" id="mute-btn" type="button" aria-pressed="false">SOUND: ON [M]</button>
+      <button class="btn btn--danger" id="crisis-btn" type="button" disabled>TRIGGER CRISIS [C]</button>
+    </footer>
+  </main>
+
+  <div class="overlay" id="overlay" role="dialog" aria-modal="true" aria-labelledby="overlay-title">
+    <div class="overlay__box panel">
+      <h2 class="overlay__title" id="overlay-title">INSERT COIN</h2>
+      <p class="overlay__sub" id="overlay-sub">One ridiculous idea. One ruthless investor. Sixty seconds to become a millionaire.</p>
+      <ul class="overlay__rules" id="overlay-rules">
+        <li>You get a random impossible startup.</li>
+        <li>Convince Mr. Mogul to invest $1,000,000.</li>
+        <li>Halfway in, a market crisis hits. Pivot or die.</li>
+        <li>The audience can trigger the crisis early [C].</li>
+      </ul>
+      <button class="btn btn--big" id="start-btn" type="button">PRESS START</button>
+      <p class="overlay__credit">AWS re:Invent 2026 Builder Hackathon / Amazon Bedrock / Amazon Nova 2.5 Sonic</p>
+    </div>
+  </div>
+
+  <script type="module" src="js/main.js"></script>
+</body>
+</html>
