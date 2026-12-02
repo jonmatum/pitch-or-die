@@ -51,11 +51,17 @@ make_offer(investment, equity)
 close_deal(accepted, reason)
 ```
 
-See [docs/architecture.md](docs/architecture.md) and [docs/submission.md](docs/submission.md).
+## Documentation
+
+- [Game design](docs/game-design.md): rules, roles, tool schemas
+- [Architecture](docs/architecture.md): data flow and components
+- [Setup](docs/setup.md): AWS prerequisites, configuration, IAM
+- [Submission checklist](docs/submission.md): Builder Center requirements and demo script
+- [Contributing](CONTRIBUTING.md) and [Security](SECURITY.md)
 
 ## Status
 
-Built during a 60-minute hackathon. The first risk to verify is reliable bidirectional audio streaming.
+Design and documentation are in place. Application code is under development during the 60-minute hackathon. The first risk to verify is reliable bidirectional audio streaming. Usage instructions will be added here once the code is committed.
 
 ## References
 
