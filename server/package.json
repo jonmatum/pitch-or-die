@@ -12,11 +12,14 @@
   "license": "ISC",
   "type": "module",
   "dependencies": {
+    "@aws-crypto/sha256-js": "^5.2.0",
     "@aws-sdk/client-bedrock-runtime": "^3.1183.0",
     "@aws-sdk/credential-providers": "^3.1183.0",
     "@smithy/node-http-handler": "^4.14.2",
+    "@smithy/types": "^4.20.0",
     "dotenv": "^18.0.10",
     "express": "^5.3.0",
+    "rxjs": "^7.8.2",
     "socket.io": "^4.8.4",
     "uuid": "^14.0.3"
   },
