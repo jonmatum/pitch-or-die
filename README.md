@@ -4,6 +4,30 @@ One ridiculous idea. One ruthless investor. Sixty seconds to become a millionair
 
 A real-time voice game built for the AWS re:Invent 2026 Builder Hackathon. The player pitches a randomly generated, absurd startup to an AI investor. Midway through the negotiation, the audience (or a judge) triggers a market crisis, and the player must pivot on the spot or lose the funding.
 
+**Live demo:** https://dpf6c76babhxc.cloudfront.net
+
+---
+
+## Screenshots
+
+### Title screen
+
+![Title screen — INSERT COIN overlay with game rules](docs/screenshots/01-title-screen.png)
+
+### Active negotiation
+
+![Active game — $560,000 offer on the table, investor says "Now we are talking. Tell me about the money." Tool calls visible in the terminal panel.](docs/screenshots/02-game-active.png)
+
+The tool-call panel on the right shows the model's live reasoning: `update_investor_interest(56, "Solid argument.")` followed by `make_offer(560000, 25)`. That is the model acting as the game engine, not just a voice layer.
+
+### Market crisis
+
+![Crisis moment — BREAKING NEWS banner fires, offer drops, investor goes angry, tool log shows the interest score drop](docs/screenshots/03-crisis-moment.png)
+
+The audience (or a judge) presses **TRIGGER CRISIS**. The screen flashes red, a breaking-news banner fires, the investor's offer drops, and the player has seconds to pivot.
+
+---
+
 ## Example round
 
 ```
@@ -40,10 +64,19 @@ The model is the game engine, not only a voice layer.
 
 Deliberately minimal: no database, no RAG, no multi-agent setup.
 
-- Browser client: microphone capture, audio playback, game UI (timer, offer, interest meter, crisis button).
-- Backend: bridges the browser to Amazon Bedrock bidirectional streaming with Nova 2.5 Sonic, adapted from the AWS speech-to-speech code examples.
-- Application code owns the timer and crisis events for predictable behavior.
-- The model calls three tools:
+```
+Browser  -->  CloudFront (HTTPS, OAC)  -->  S3 (private, versioned)
+    |
+    v
+Cognito Identity Pool  (unauthenticated identity, scoped IAM role)
+    |
+    v
+Direct SigV4-signed WebSocket  -->  Amazon Bedrock  -->  Nova 2.5 Sonic
+```
+
+No backend server. Zero cost at idle.
+
+Application code owns the timer and crisis events for predictable behavior. The model calls three tools:
 
 ```
 update_investor_interest(score, reason)
@@ -51,18 +84,27 @@ make_offer(investment, equity)
 close_deal(accepted, reason)
 ```
 
+## Generating screenshots
+
+Screenshots are generated automatically with Playwright against the live site:
+
+```bash
+python3 scripts/screenshot.py
+# or against a local server:
+python3 scripts/screenshot.py --url http://localhost:8765 --out docs/screenshots
+```
+
+Requires `playwright` (`pip install playwright && playwright install chromium`).
+
 ## Documentation
 
 - [Game design](docs/game-design.md): rules, roles, tool schemas
 - [Architecture](docs/architecture.md): data flow and components
-- [Setup](docs/setup.md): AWS prerequisites, configuration, IAM
+- [Setup](docs/setup.md): AWS prerequisites, configuration, IAM, live deployment URL
+- [OIDC setup](docs/oidc-setup.md): GitHub Actions deploy role creation
 - [Submission checklist](docs/submission.md): Builder Center requirements and demo script
 - [Design system](DESIGN.md): retro arcade look, colors, components, sound
 - [Contributing](CONTRIBUTING.md) and [Security](SECURITY.md)
-
-## Status
-
-Design and documentation are in place. Application code is under development during the 60-minute hackathon. The first risk to verify is reliable bidirectional audio streaming. Usage instructions will be added here once the code is committed.
 
 ## References
 
@@ -77,6 +119,7 @@ Design and documentation are in place. Application code is under development dur
 | Location | Caesars Forum, Content Hub, Forum 118-125, Builder Loft (Las Vegas) |
 | Platform | Amazon Bedrock |
 | Model | Amazon Nova 2.5 Sonic |
+| Live URL | https://dpf6c76babhxc.cloudfront.net |
 | Submission | Project page on Builder Center with public repo link |
 
 ## License
