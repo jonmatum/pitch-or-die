@@ -10,3 +10,5 @@ infra/node_modules/
 infra/dist/
 infra/cdk.out/
 infra/cdk-outputs.json
+server/node_modules/
+server/.env

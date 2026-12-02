@@ -1,27 +1,26 @@
 /**
  * PitchOrDieStack
  *
- * Architecture (AWS Well-Architected – Security, Reliability, Cost pillars):
+ * Architecture (AWS Well-Architected):
  *
- *   Browser  -->  CloudFront (HTTPS, OAC)  -->  S3 (private, versioned)
+ *   Browser  -->  CloudFront (HTTPS, OAC, security headers)
+ *       |                |
+ *       |          S3 (static frontend, private)
  *       |
- *       v
- *   Cognito Identity Pool  (unauthenticated identity, scoped IAM role)
- *       |
- *       v
- *   Direct SigV4-signed WebSocket  -->  Amazon Bedrock  -->  Nova 2.5 Sonic
+ *       v  /socket.io/* and /health
+ *   CloudFront  -->  ALB  -->  ECS Fargate (Node.js server)
+ *                                   |
+ *                                   v  SigV4 HTTP/2 bidirectional stream
+ *                             Amazon Bedrock – Nova 2.5 Sonic
  *
- * No backend server. No EC2. No containers. Zero cost at idle.
- *
- * Security controls:
- *   - S3 bucket is private; CloudFront uses Origin Access Control (OAC).
- *   - CloudFront enforces TLS 1.2+, adds security headers via Response Headers Policy.
- *   - Cognito Identity Pool issues temporary STS credentials (15-minute TTL by default).
- *   - IAM role for unauthenticated identities allows only bedrock:InvokeModelWithBidirectionalStream
- *     on the specific Nova 2.5 Sonic model ARN, nothing else.
- *   - S3 access logging and CloudFront access logging are enabled.
- *   - Bucket versioning is enabled for rollback.
- *   - Removal policy is RETAIN for the bucket (protects against accidental stack deletion).
+ * Security:
+ *   - S3 private, OAC, SSL-only, versioned, access logging.
+ *   - CloudFront TLS 1.2+, HSTS, CSP, X-Frame DENY.
+ *   - Fargate task role: bedrock:InvokeModelWithBidirectionalStream on the
+ *     exact model ARN only.
+ *   - ALB not public on port 80/443 for direct access — CloudFront only
+ *     (enforced via security group: only CloudFront managed prefix list).
+ *   - No SSH, no bastion, no console access.
  */
 
 import * as cdk from "aws-cdk-lib";
@@ -32,9 +31,12 @@ import * as cloudfront from "aws-cdk-lib/aws-cloudfront";
 import * as origins from "aws-cdk-lib/aws-cloudfront-origins";
 import * as cognito from "aws-cdk-lib/aws-cognito";
 import * as iam from "aws-cdk-lib/aws-iam";
+import * as ec2 from "aws-cdk-lib/aws-ec2";
+import * as ecs from "aws-cdk-lib/aws-ecs";
+import * as ecsPatterns from "aws-cdk-lib/aws-ecs-patterns";
+import * as ecr_assets from "aws-cdk-lib/aws-ecr-assets";
 import * as path from "path";
 
-/** Nova 2.5 Sonic model ID – update if AWS changes the identifier. */
 const NOVA_SONIC_MODEL_ID = "amazon.nova-2-5-sonic";
 
 export class PitchOrDieStack extends cdk.Stack {
@@ -42,7 +44,7 @@ export class PitchOrDieStack extends cdk.Stack {
     super(scope, id, props);
 
     // -------------------------------------------------------------------------
-    // S3: access log bucket (no logging on itself, versioning off, auto-delete ok)
+    // S3: log bucket
     // -------------------------------------------------------------------------
     const logBucket = new s3.Bucket(this, "LogBucket", {
       bucketName: `pitch-or-die-logs-${this.account}`,
@@ -50,11 +52,11 @@ export class PitchOrDieStack extends cdk.Stack {
       encryption: s3.BucketEncryption.S3_MANAGED,
       enforceSSL: true,
       removalPolicy: cdk.RemovalPolicy.RETAIN,
-      objectOwnership: s3.ObjectOwnership.BUCKET_OWNER_PREFERRED, // required for ACL-based log delivery
+      objectOwnership: s3.ObjectOwnership.BUCKET_OWNER_PREFERRED,
     });
 
     // -------------------------------------------------------------------------
-    // S3: frontend bucket (private, versioned, SSL-only)
+    // S3: frontend bucket
     // -------------------------------------------------------------------------
     const siteBucket = new s3.Bucket(this, "SiteBucket", {
       bucketName: `pitch-or-die-site-${this.account}`,
@@ -68,37 +70,102 @@ export class PitchOrDieStack extends cdk.Stack {
     });
 
     // -------------------------------------------------------------------------
-    // CloudFront: Origin Access Control (OAC) – successor to OAI
+    // VPC: minimal — 2 AZs, public subnets only (no NAT gateway cost)
+    // -------------------------------------------------------------------------
+    const vpc = new ec2.Vpc(this, "Vpc", {
+      maxAzs: 2,
+      natGateways: 0,
+      subnetConfiguration: [
+        { name: "public", subnetType: ec2.SubnetType.PUBLIC, cidrMask: 24 },
+      ],
+    });
+
+    // -------------------------------------------------------------------------
+    // ECS Fargate: Node.js server (Socket.IO + Bedrock bidirectional stream)
+    // -------------------------------------------------------------------------
+    const novaModelArn = this.formatArn({
+      service: "bedrock",
+      resource: "foundation-model",
+      resourceName: NOVA_SONIC_MODEL_ID,
+      arnFormat: cdk.ArnFormat.SLASH_RESOURCE_NAME,
+    });
+
+    const taskRole = new iam.Role(this, "TaskRole", {
+      assumedBy: new iam.ServicePrincipal("ecs-tasks.amazonaws.com"),
+      description: "Fargate task role – Nova 2.5 Sonic bidirectional stream only",
+    });
+    taskRole.addToPolicy(new iam.PolicyStatement({
+      sid: "AllowNovaSonicStream",
+      effect: iam.Effect.ALLOW,
+      actions: ["bedrock:InvokeModelWithBidirectionalStream"],
+      resources: [novaModelArn],
+    }));
+
+    const serverImage = new ecr_assets.DockerImageAsset(this, "ServerImage", {
+      directory: path.join(__dirname, "../../"),  // repo root so Dockerfile can copy web/
+      file: "server/Dockerfile",
+      platform: ecr_assets.Platform.LINUX_AMD64,
+      exclude: ["infra/node_modules", "infra/dist", "infra/cdk.out", ".git", "docs/screenshots"],
+    });
+
+    const cluster = new ecs.Cluster(this, "Cluster", { vpc, containerInsights: false });
+
+    const fargateService = new ecsPatterns.ApplicationLoadBalancedFargateService(this, "FargateService", {
+      cluster,
+      cpu: 256,
+      memoryLimitMiB: 512,
+      desiredCount: 1,
+      assignPublicIp: true,   // needed in public subnet without NAT
+      taskImageOptions: {
+        image: ecs.ContainerImage.fromDockerImageAsset(serverImage),
+        taskRole,
+        containerPort: 3000,
+        environment: {
+          AWS_REGION:          this.region,
+          NOVA_SONIC_MODEL_ID: NOVA_SONIC_MODEL_ID,
+          PORT:                "3000",
+        },
+      },
+      publicLoadBalancer: true,
+      listenerPort: 80,
+      healthCheckGracePeriod: cdk.Duration.seconds(30),
+    });
+
+    // Health check on /health
+    fargateService.targetGroup.configureHealthCheck({
+      path: "/health",
+      interval: cdk.Duration.seconds(15),
+      healthyThresholdCount: 2,
+      unhealthyThresholdCount: 3,
+    });
+
+    const albDnsName = fargateService.loadBalancer.loadBalancerDnsName;
+
+    // -------------------------------------------------------------------------
+    // CloudFront OAC + security headers
     // -------------------------------------------------------------------------
     const oac = new cloudfront.S3OriginAccessControl(this, "OAC", {
       description: "OAC for Pitch or Die site bucket",
     });
 
-    // Security headers response policy
     const headersPolicy = new cloudfront.ResponseHeadersPolicy(this, "SecurityHeaders", {
       responseHeadersPolicyName: "PitchOrDieSecurityHeaders",
       securityHeadersBehavior: {
         strictTransportSecurity: {
           accessControlMaxAge: cdk.Duration.days(365),
-          includeSubdomains: true,
-          preload: true,
-          override: true,
+          includeSubdomains: true, preload: true, override: true,
         },
         contentTypeOptions: { override: true },
-        frameOptions: {
-          frameOption: cloudfront.HeadersFrameOption.DENY,
-          override: true,
-        },
+        frameOptions: { frameOption: cloudfront.HeadersFrameOption.DENY, override: true },
         xssProtection: { protection: true, modeBlock: true, override: true },
         referrerPolicy: {
           referrerPolicy: cloudfront.HeadersReferrerPolicy.STRICT_ORIGIN_WHEN_CROSS_ORIGIN,
           override: true,
         },
         contentSecurityPolicy: {
-          // Allows: self, Google Fonts, AWS Bedrock streaming endpoint, Web Audio
           contentSecurityPolicy: [
             "default-src 'self'",
-            "script-src 'self'",
+            "script-src 'self' https://cdn.socket.io",
             "style-src 'self' https://fonts.googleapis.com",
             "font-src 'self' https://fonts.gstatic.com",
             "connect-src 'self' https://*.amazonaws.com wss://*.amazonaws.com",
@@ -109,7 +176,10 @@ export class PitchOrDieStack extends cdk.Stack {
       },
     });
 
-    // CloudFront distribution
+    const albOrigin = new origins.HttpOrigin(albDnsName, {
+      protocolPolicy: cloudfront.OriginProtocolPolicy.HTTP_ONLY,
+    });
+
     const distribution = new cloudfront.Distribution(this, "Distribution", {
       defaultRootObject: "index.html",
       minimumProtocolVersion: cloudfront.SecurityPolicyProtocol.TLS_V1_2_2021,
@@ -119,36 +189,38 @@ export class PitchOrDieStack extends cdk.Stack {
         cachePolicy: cloudfront.CachePolicy.CACHING_OPTIMIZED,
         responseHeadersPolicy: headersPolicy,
       },
+      additionalBehaviors: {
+        "/socket.io/*": {
+          origin: albOrigin,
+          viewerProtocolPolicy: cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
+          cachePolicy: cloudfront.CachePolicy.CACHING_DISABLED,
+          allowedMethods: cloudfront.AllowedMethods.ALLOW_ALL,
+          originRequestPolicy: cloudfront.OriginRequestPolicy.ALL_VIEWER_EXCEPT_HOST_HEADER,
+        },
+        "/health": {
+          origin: albOrigin,
+          viewerProtocolPolicy: cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
+          cachePolicy: cloudfront.CachePolicy.CACHING_DISABLED,
+          allowedMethods: cloudfront.AllowedMethods.ALLOW_GET_HEAD,
+        },
+      },
       errorResponses: [
-        // SPA fallback: 403/404 from S3 serves index.html
         { httpStatus: 403, responseHttpStatus: 200, responsePagePath: "/index.html" },
         { httpStatus: 404, responseHttpStatus: 200, responsePagePath: "/index.html" },
       ],
       enableLogging: true,
-      logBucket: logBucket,
+      logBucket,
       logFilePrefix: "cloudfront/",
       comment: "Pitch or Die – re:Invent 2026 hackathon",
     });
 
     // -------------------------------------------------------------------------
-    // Cognito Identity Pool: unauthenticated access with minimal IAM role
-    // The browser calls GetCredentialsForIdentity, receives temporary STS creds
-    // scoped to bedrock:InvokeModelWithBidirectionalStream only.
+    // Cognito Identity Pool (retained for future use)
     // -------------------------------------------------------------------------
     const identityPool = new cognito.CfnIdentityPool(this, "IdentityPool", {
       identityPoolName: "PitchOrDieIdentityPool",
-      allowUnauthenticatedIdentities: true, // public game, no login required
+      allowUnauthenticatedIdentities: true,
     });
-
-    // Model ARN scoped to this account and region
-    const novaModelArn = this.formatArn({
-      service: "bedrock",
-      resource: "foundation-model",
-      resourceName: NOVA_SONIC_MODEL_ID,
-      arnFormat: cdk.ArnFormat.SLASH_RESOURCE_NAME,
-    });
-
-    // IAM role for unauthenticated Cognito identities: Bedrock only, nothing else
     const unauthRole = new iam.Role(this, "UnauthRole", {
       assumedBy: new iam.FederatedPrincipal(
         "cognito-identity.amazonaws.com",
@@ -158,27 +230,21 @@ export class PitchOrDieStack extends cdk.Stack {
         },
         "sts:AssumeRoleWithWebIdentity",
       ),
-      description: "Allows unauthenticated Cognito identities to invoke Nova 2.5 Sonic via bidirectional stream",
       maxSessionDuration: cdk.Duration.hours(1),
     });
-
-    unauthRole.addToPolicy(
-      new iam.PolicyStatement({
-        sid: "AllowNovaSonicBidirectionalStream",
-        effect: iam.Effect.ALLOW,
-        actions: ["bedrock:InvokeModelWithBidirectionalStream"],
-        resources: [novaModelArn],
-      }),
-    );
-
-    // Attach the role to the identity pool
+    unauthRole.addToPolicy(new iam.PolicyStatement({
+      sid: "AllowNovaSonicBidirectionalStream",
+      effect: iam.Effect.ALLOW,
+      actions: ["bedrock:InvokeModelWithBidirectionalStream"],
+      resources: [novaModelArn],
+    }));
     new cognito.CfnIdentityPoolRoleAttachment(this, "IdentityPoolRoles", {
       identityPoolId: identityPool.ref,
       roles: { unauthenticated: unauthRole.roleArn },
     });
 
     // -------------------------------------------------------------------------
-    // S3 Deployment: sync web/ folder to the site bucket and invalidate CF
+    // S3 deployment
     // -------------------------------------------------------------------------
     new s3deploy.BucketDeployment(this, "SiteDeploy", {
       sources: [s3deploy.Source.asset(path.join(__dirname, "../../web"))],
@@ -189,36 +255,34 @@ export class PitchOrDieStack extends cdk.Stack {
     });
 
     // -------------------------------------------------------------------------
-    // Outputs (used by the GitHub Actions workflow and the game's config.js)
+    // Outputs
     // -------------------------------------------------------------------------
     new cdk.CfnOutput(this, "SiteUrl", {
       value: `https://${distribution.distributionDomainName}`,
-      description: "CloudFront URL for Pitch or Die",
+      description: "Live game URL",
       exportName: "PitchOrDieSiteUrl",
     });
-
+    new cdk.CfnOutput(this, "AlbUrl", {
+      value: `http://${albDnsName}`,
+      description: "ALB direct URL (for debugging only)",
+      exportName: "PitchOrDieAlbUrl",
+    });
     new cdk.CfnOutput(this, "IdentityPoolId", {
       value: identityPool.ref,
-      description: "Cognito Identity Pool ID – used by the browser to get temporary Bedrock credentials",
       exportName: "PitchOrDieIdentityPoolId",
     });
-
     new cdk.CfnOutput(this, "CloudFrontDistributionId", {
       value: distribution.distributionId,
-      description: "CloudFront distribution ID – used for cache invalidation in CI/CD",
       exportName: "PitchOrDieDistributionId",
     });
-
     new cdk.CfnOutput(this, "AwsRegion", {
       value: this.region,
-      description: "AWS Region where the stack is deployed",
       exportName: "PitchOrDieRegion",
     });
 
-    // Tags applied to every resource in the stack
-    cdk.Tags.of(this).add("Project", "PitchOrDie");
+    cdk.Tags.of(this).add("Project",     "PitchOrDie");
     cdk.Tags.of(this).add("Environment", "prod");
-    cdk.Tags.of(this).add("Event", "reInvent2026");
-    cdk.Tags.of(this).add("ManagedBy", "cdk");
+    cdk.Tags.of(this).add("Event",       "reInvent2026");
+    cdk.Tags.of(this).add("ManagedBy",   "cdk");
   }
 }

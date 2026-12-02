@@ -1,12 +1,42 @@
-/** Pitch or Die - game controller. Wires state, UI, sound and the investor adapter. */
+/**
+ * Pitch or Die – game controller
+ *
+ * Mode detection (runs at boot):
+ *   - If window.__SONIC_MODE === "mock" or the page is served from a plain
+ *     file:// or static S3/CloudFront origin with no /health endpoint,
+ *     the scripted mock investor runs.
+ *   - Otherwise the SonicInvestor (Socket.IO + Nova 2.5 Sonic) runs.
+ *
+ * The two adapters share the same event contract so this file never changes.
+ */
 import { ROUND_SECONDS, CRISIS_AT_SECONDS, STARTUPS } from "./data.js";
 import { drawInvestor } from "./sprite.js";
 import { sfx } from "./sound.js";
 import { mockInvestor } from "./investor-mock.js";
+import { SonicInvestor } from "./investor-sonic.js";
 
-// The investor adapter is the only thing that changes when Nova 2.5 Sonic is connected.
-const investor = mockInvestor;
+// ---------- adapter selection ----------
+let investor      = null;   // set in startRound after mode is confirmed
+let sonicInstance = null;   // kept alive for the duration of a round
+let useSonic      = false;
 
+async function detectMode() {
+  if (window.__SONIC_MODE === "mock") { useSonic = false; return; }
+  try {
+    const r = await fetch("/health", { method: "GET", signal: AbortSignal.timeout(1500) });
+    useSonic = r.ok;
+  } catch (_) {
+    useSonic = false;
+  }
+  updateModeBadge();
+}
+
+function updateModeBadge() {
+  el.modeBadge.hidden  =  useSonic;
+  el.liveBadge.hidden  = !useSonic;
+}
+
+// ---------- DOM refs ----------
 const $ = (id) => document.getElementById(id);
 const el = {
   name: $("startup-name"), tagline: $("startup-tagline"), timer: $("timer"),
@@ -17,11 +47,14 @@ const el = {
   crisis: $("crisis"), crisisText: $("crisis-text"), flash: $("flash"),
   overlay: $("overlay"), oTitle: $("overlay-title"), oSub: $("overlay-sub"),
   oRules: $("overlay-rules"), startBtn: $("start-btn"),
+  modeBadge: $("mode-badge"), liveBadge: $("live-badge"),
 };
 
 const g = el.canvas.getContext("2d");
+
+// ---------- state ----------
 const state = {
-  phase: "title", // title | playing | over
+  phase: "title",
   startup: null, startupIndex: -1,
   left: ROUND_SECONDS, interest: 30, offer: 0, equity: null,
   crisisActive: false, crisisDone: false,
@@ -32,11 +65,13 @@ const state = {
 // ---------- avatar ----------
 function renderAvatar() {
   const mouthByMood = { idle: "closed", happy: "smile", angry: "frown" };
-  const mouth = state.talking ? (Math.random() > 0.4 ? "open" : "closed") : mouthByMood[state.mood];
+  const mouth = state.talking
+    ? (Math.random() > 0.4 ? "open" : "closed")
+    : mouthByMood[state.mood] ?? "closed";
   drawInvestor(g, { mouth, mood: state.mood });
   el.avatarPanel.classList.toggle("is-talking", state.talking);
-  el.avatarPanel.classList.toggle("is-angry", state.mood === "angry");
-  el.avatarPanel.classList.toggle("is-happy", state.mood === "happy");
+  el.avatarPanel.classList.toggle("is-angry",   state.mood === "angry");
+  el.avatarPanel.classList.toggle("is-happy",   state.mood === "happy");
 }
 
 function say(text, mood = "idle") {
@@ -56,7 +91,7 @@ function say(text, mood = "idle") {
   renderAvatar();
 }
 
-// ---------- game state and tools ----------
+// ---------- tool handler (same for mock and Sonic) ----------
 function renderMeter() {
   const on = Math.round(state.interest / 10);
   el.meter.innerHTML = "";
@@ -89,18 +124,18 @@ function logTool(name, args) {
   while (el.log.children.length > 5) el.log.removeChild(el.log.firstChild);
 }
 
-/** One handler for every tool call, whether from the mock or the live model. */
 function applyTool(name, args) {
   logTool(name, args);
   if (name === "update_investor_interest") {
-    state.interest = args.score;
-    el.reason.textContent = args.reason.toUpperCase();
+    state.interest = Math.max(0, Math.min(100, args.score));
+    el.reason.textContent = String(args.reason).toUpperCase();
     renderMeter();
   } else if (name === "make_offer") {
     const prev = state.offer;
-    state.offer = args.investment; state.equity = args.equity;
+    state.offer  = args.investment;
+    state.equity = args.equity;
     el.equity.textContent = `EQUITY: ${args.equity}%`;
-    el.offer.classList.toggle("is-up", args.investment > prev);
+    el.offer.classList.toggle("is-up",   args.investment > prev);
     el.offer.classList.toggle("is-down", args.investment < prev);
     (args.investment > prev ? sfx.coin : sfx.drop)();
     animateOffer();
@@ -109,18 +144,37 @@ function applyTool(name, args) {
   }
 }
 
-function applyResult(result) {
-  say(result.line, result.mood);
-  result.tools.forEach((t) => applyTool(t.name, t.args));
+/** Used by the mock adapter */
+function applyResult({ line, mood, tools }) {
+  say(line, mood);
+  tools.forEach((t) => applyTool(t.name, t.args));
 }
 
-// ---------- round control ----------
-function ctx() { return { interest: state.interest, crisisActive: state.crisisActive, left: state.left }; }
+// ---------- Sonic event wiring ----------
+function wireSonic(sonic) {
+  sonic.addEventListener("transcript", (e) => {
+    say(e.detail.text, state.mood);
+  });
+  sonic.addEventListener("tool_call", (e) => {
+    applyTool(e.detail.name, e.detail.args);
+  });
+  sonic.addEventListener("error", (e) => {
+    console.error("Sonic error:", e.detail.message);
+    say("Technical difficulties. Falling back to demo mode.", "angry");
+    sonicInstance = null;
+    investor = mockInvestor;
+    updateModeBadge();
+  });
+  sonic.addEventListener("ended", () => {
+    if (state.phase === "playing") endRound(state.interest >= 55);
+  });
+}
 
+// ---------- startup ----------
 function setStartup(i) {
   state.startupIndex = i;
   state.startup = STARTUPS[i];
-  el.name.textContent = state.startup.name.toUpperCase();
+  el.name.textContent    = state.startup.name.toUpperCase();
   el.tagline.textContent = state.startup.tagline;
 }
 
@@ -130,23 +184,46 @@ function newStartup() {
   sfx.coin();
 }
 
+// ---------- timer ----------
 function renderTimer() {
   const s = Math.max(0, Math.ceil(state.left));
   el.timer.textContent = `00:${String(s).padStart(2, "0")}`;
   el.timer.classList.toggle("is-warning", s <= 20 && s > 10);
-  el.timer.classList.toggle("is-danger", s <= 10);
+  el.timer.classList.toggle("is-danger",  s <= 10);
 }
 
-function startRound() {
+// ---------- round ----------
+async function startRound() {
   sfx.unlock(); sfx.start();
   if (state.startupIndex < 0) setStartup(Math.floor(Math.random() * STARTUPS.length));
-  Object.assign(state, { phase: "playing", left: ROUND_SECONDS, interest: 30, offer: 0, shownOffer: 0, equity: null, crisisActive: false, crisisDone: false });
+
+  Object.assign(state, {
+    phase: "playing", left: ROUND_SECONDS,
+    interest: 30, offer: 0, shownOffer: 0, equity: null,
+    crisisActive: false, crisisDone: false,
+  });
+
   el.overlay.hidden = true; el.crisis.hidden = true; el.log.innerHTML = "";
   el.offer.textContent = "$0"; el.equity.textContent = "EQUITY: --";
   el.input.disabled = el.send.disabled = el.crisisBtn.disabled = false;
   el.newBtn.disabled = true;
   renderTimer(); renderMeter();
-  applyResult(investor.opener());
+
+  if (useSonic) {
+    // ---- live Nova 2.5 Sonic path ----
+    sonicInstance = new SonicInvestor();
+    sonicInstance.setMuted(sfx.isMuted());
+    wireSonic(sonicInstance);
+    // start() opens the socket, starts the Bedrock session, starts the mic
+    await sonicInstance.start(state.startup);
+    say("Session open. Speak your pitch.", "idle");
+    // Sonic handles all responses via events; no manual opener call needed
+  } else {
+    // ---- mock path ----
+    investor = mockInvestor;
+    applyResult(investor.opener());
+  }
+
   el.input.focus();
   clearInterval(state.timerId);
   let last = performance.now();
@@ -157,7 +234,15 @@ function startRound() {
     renderTimer();
     if (Math.ceil(state.left) !== prev && state.left <= 10 && state.left > 0) sfx.tick();
     if (!state.crisisDone && state.left <= ROUND_SECONDS - CRISIS_AT_SECONDS) triggerCrisis();
-    if (state.left <= 0) { clearInterval(state.timerId); applyResult(investor.decide(ctx())); }
+    if (state.left <= 0) {
+      clearInterval(state.timerId);
+      if (useSonic && sonicInstance) {
+        // inject a closing prompt so the model delivers a final verdict
+        sonicInstance.sendText("The time is up. Make your final decision.");
+      } else {
+        applyResult(investor.decide({ interest: state.interest, crisisActive: state.crisisActive, left: 0 }));
+      }
+    }
   }, 100);
 }
 
@@ -165,11 +250,21 @@ function triggerCrisis() {
   if (state.phase !== "playing" || state.crisisDone) return;
   state.crisisDone = state.crisisActive = true;
   el.crisisBtn.disabled = true;
+
   el.crisisText.textContent = state.startup.crisis;
   el.crisis.hidden = false;
   el.flash.classList.remove("go"); void el.flash.offsetWidth; el.flash.classList.add("go");
   sfx.siren();
-  applyResult(investor.crisis(ctx()));
+
+  if (useSonic && sonicInstance) {
+    // inject the crisis as a text turn so the model reacts in voice
+    sonicInstance.sendText(
+      `BREAKING NEWS: ${state.startup.crisis} React as the investor hearing this news. Update your offer.`
+    );
+  } else {
+    applyResult(investor.crisis({ interest: state.interest, crisisActive: true, left: state.left }));
+  }
+
   setTimeout(() => { el.crisis.hidden = true; }, 6000);
 }
 
@@ -177,13 +272,17 @@ function endRound(accepted) {
   if (state.phase !== "playing") return;
   state.phase = "over";
   clearInterval(state.timerId);
+
+  if (sonicInstance) { sonicInstance.stop(); sonicInstance = null; }
+
   el.input.disabled = el.send.disabled = el.crisisBtn.disabled = true;
   el.newBtn.disabled = false;
+
   setTimeout(() => {
     el.crisis.hidden = true;
-    el.oTitle.className = "overlay__title " + (accepted ? "win" : "lose");
+    el.oTitle.className  = "overlay__title " + (accepted ? "win" : "lose");
     el.oTitle.textContent = accepted ? "DEAL!" : "GAME OVER";
-    el.oSub.textContent = accepted
+    el.oSub.textContent   = accepted
       ? `${fmt(state.offer)} for ${state.equity ?? "?"}% of ${state.startup.name}.`
       : "No deal. Press start to try again.";
     el.oRules.hidden = true;
@@ -202,28 +301,37 @@ function confetti() {
     c.style.left = Math.random() * 100 + "vw";
     c.style.background = colors[i % colors.length];
     c.style.animationDuration = 2 + Math.random() * 2.5 + "s";
-    c.style.animationDelay = Math.random() * 0.8 + "s";
+    c.style.animationDelay    = Math.random() * 0.8 + "s";
     document.body.appendChild(c);
     setTimeout(() => c.remove(), 6000);
   }
 }
 
-// ---------- events ----------
+// ---------- input events ----------
 el.startBtn.addEventListener("click", startRound);
 el.newBtn.addEventListener("click", newStartup);
 el.crisisBtn.addEventListener("click", triggerCrisis);
+
 el.muteBtn.addEventListener("click", () => {
   sfx.setMuted(!sfx.isMuted());
   el.muteBtn.textContent = `SOUND: ${sfx.isMuted() ? "OFF" : "ON"} [M]`;
   el.muteBtn.setAttribute("aria-pressed", String(sfx.isMuted()));
+  if (sonicInstance) sonicInstance.setMuted(sfx.isMuted());
 });
+
 el.form.addEventListener("submit", (e) => {
   e.preventDefault();
   if (state.phase !== "playing") return;
-  const text = el.input.value; el.input.value = "";
+  const text = el.input.value.trim(); if (!text) return;
+  el.input.value = "";
   sfx.send();
-  applyResult(investor.respond(text, ctx()));
+  if (useSonic && sonicInstance) {
+    sonicInstance.sendText(text);
+  } else {
+    applyResult(investor.respond(text, { interest: state.interest, crisisActive: state.crisisActive, left: state.left }));
+  }
 });
+
 document.addEventListener("keydown", (e) => {
   if (e.target === el.input) return;
   const k = e.key.toLowerCase();
@@ -234,4 +342,4 @@ document.addEventListener("keydown", (e) => {
 
 // ---------- boot ----------
 renderMeter(); renderTimer(); renderAvatar();
-el.startBtn.focus();
+detectMode().then(() => el.startBtn.focus());
