@@ -240,7 +240,23 @@ body::after {
 .confetti { position: fixed; top: -12px; width: 10px; height: 10px; z-index: 80; pointer-events: none; animation: fall linear forwards; }
 @keyframes fall { to { transform: translateY(110vh) rotate(540deg); } }
 
-/* ---------- responsive + a11y ---------- */
+/* SPEAK button — prominent, push-to-talk */
+.btn--speak {
+  background: var(--info);
+  color: var(--bg);
+  border-color: #000;
+  flex: 1;
+  font-size: 13px;
+  transition: none;
+}
+.btn--speak.is-active,
+.btn--speak:active:not(:disabled) {
+  background: var(--success);
+  box-shadow: none;
+  transform: translate(6px, 6px);
+  animation: blink .3s steps(1) infinite;
+}
+.btn--speak:disabled { opacity: .4; cursor: not-allowed; }
 @media (max-width: 820px) {
   .stats { grid-template-columns: 1fr; }
   .stage { grid-template-columns: 1fr; }
