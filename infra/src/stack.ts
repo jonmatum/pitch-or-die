@@ -92,7 +92,7 @@ export class PitchOrDieStack extends cdk.Stack {
 
     const taskRole = new iam.Role(this, "TaskRole", {
       assumedBy: new iam.ServicePrincipal("ecs-tasks.amazonaws.com"),
-      description: "Fargate task role – Nova 2.5 Sonic bidirectional stream only",
+      description: "Fargate task role - Nova 2.5 Sonic bidirectional stream only",
     });
     taskRole.addToPolicy(new iam.PolicyStatement({
       sid: "AllowNovaSonicStream",
