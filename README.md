@@ -62,19 +62,42 @@ The model is the game engine, not only a voice layer.
 
 ## Architecture
 
-Deliberately minimal: no database, no RAG, no multi-agent setup.
+Deliberately minimal: no database, no RAG, no multi-agent setup. No backend server. Zero cost at idle.
 
-```
-Browser  -->  CloudFront (HTTPS, OAC)  -->  S3 (private, versioned)
-    |
-    v
-Cognito Identity Pool  (unauthenticated identity, scoped IAM role)
-    |
-    v
-Direct SigV4-signed WebSocket  -->  Amazon Bedrock  -->  Nova 2.5 Sonic
-```
+```mermaid
+flowchart TD
+    subgraph Browser["Browser (static SPA)"]
+        UI["Game UI\ntimer · offer · interest meter\ncrisis button · captions"]
+        Audio["Microphone capture\n& audio playback"]
+        Tools["Tool handler\nupdate_investor_interest\nmake_offer · close_deal"]
+    end
 
-No backend server. Zero cost at idle.
+    subgraph AWS["AWS (serverless)"]
+        CF["CloudFront\nHTTPS · OAC · TLS 1.2+\nsecurity headers"]
+        S3["S3\nprivate · versioned\naccess logging"]
+        Cognito["Cognito Identity Pool\ntemporary STS credentials\nscoped IAM role"]
+        Bedrock["Amazon Bedrock\nNova 2.5 Sonic"]
+    end
+
+    User["Player"] -->|speaks| Audio
+    Audience["Audience"] -->|presses crisis button| UI
+
+    CF -->|serves static files| Browser
+    S3 -->|origin| CF
+
+    Browser -->|GetCredentialsForIdentity| Cognito
+    Cognito -->|15-min STS token\nbedrock:InvokeModelWithBidirectionalStream only| Browser
+
+    Audio -->|SigV4-signed WebSocket\nbidirectional audio stream| Bedrock
+    Bedrock -->|speech response + tool calls| Audio
+    Bedrock -->|tool calls| Tools
+    Tools -->|game state updates| UI
+
+    style Browser fill:#1b2740,stroke:#ff9900,color:#f5f1e6
+    style AWS fill:#0b1020,stroke:#35c8ff,color:#f5f1e6
+    style Bedrock fill:#232f3e,stroke:#39ff88,color:#f5f1e6
+    style Cognito fill:#232f3e,stroke:#ffd400,color:#f5f1e6
+```
 
 Application code owns the timer and crisis events for predictable behavior. The model calls three tools:
 
