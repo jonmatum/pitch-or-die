@@ -57,6 +57,7 @@ close_deal(accepted, reason)
 - [Architecture](docs/architecture.md): data flow and components
 - [Setup](docs/setup.md): AWS prerequisites, configuration, IAM
 - [Submission checklist](docs/submission.md): Builder Center requirements and demo script
+- [Design system](DESIGN.md): retro arcade look, colors, components, sound
 - [Contributing](CONTRIBUTING.md) and [Security](SECURITY.md)
 
 ## Status
