@@ -83,13 +83,15 @@
     <form class="pitch" id="pitch-form" autocomplete="off">
       <label class="sr-only" for="pitch-input">Your pitch</label>
       <input class="pitch__input" id="pitch-input" type="text" maxlength="240"
-             placeholder="Type your pitch and press Enter (voice arrives with Nova 2.5 Sonic)" disabled>
+             placeholder="Type your pitch and press Enter — or hold SPEAK to use your voice" disabled>
       <button class="btn" id="pitch-send" type="submit" disabled>PITCH</button>
     </form>
 
     <footer class="controls">
       <button class="btn btn--ghost" id="new-btn" type="button">NEW STARTUP [N]</button>
       <button class="btn btn--ghost" id="mute-btn" type="button" aria-pressed="false">SOUND: ON [M]</button>
+      <button class="btn btn--speak" id="speak-btn" type="button" disabled
+              aria-label="Hold to speak your pitch">HOLD TO SPEAK [SPACE]</button>
       <button class="btn btn--danger" id="crisis-btn" type="button" disabled>TRIGGER CRISIS [C]</button>
     </footer>
   </main>

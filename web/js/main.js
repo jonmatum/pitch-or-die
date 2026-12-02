@@ -44,6 +44,7 @@ const el = {
   caption: $("caption"), log: $("tool-log"), avatarPanel: $("avatar-panel"), canvas: $("avatar"),
   form: $("pitch-form"), input: $("pitch-input"), send: $("pitch-send"),
   newBtn: $("new-btn"), muteBtn: $("mute-btn"), crisisBtn: $("crisis-btn"),
+  speakBtn: $("speak-btn"),
   crisis: $("crisis"), crisisText: $("crisis-text"), flash: $("flash"),
   overlay: $("overlay"), oTitle: $("overlay-title"), oSub: $("overlay-sub"),
   oRules: $("overlay-rules"), startBtn: $("start-btn"),
@@ -158,12 +159,21 @@ function wireSonic(sonic) {
   sonic.addEventListener("tool_call", (e) => {
     applyTool(e.detail.name, e.detail.args);
   });
+  sonic.addEventListener("audio_start", () => {
+    state.talking = true; renderAvatar();
+    el.speakBtn.disabled = true; // can't interrupt while investor speaks
+  });
+  sonic.addEventListener("audio_end", () => {
+    state.talking = false; renderAvatar();
+    if (state.phase === "playing") el.speakBtn.disabled = false;
+  });
   sonic.addEventListener("error", (e) => {
     console.error("Sonic error:", e.detail.message);
-    say("Technical difficulties. Falling back to demo mode.", "angry");
+    say("Connection issue. Switching to demo mode.", "angry");
     sonicInstance = null;
     investor = mockInvestor;
     updateModeBadge();
+    el.speakBtn.disabled = true;
   });
   sonic.addEventListener("ended", () => {
     if (state.phase === "playing") endRound(state.interest >= 55);
@@ -206,6 +216,7 @@ async function startRound() {
   el.overlay.hidden = true; el.crisis.hidden = true; el.log.innerHTML = "";
   el.offer.textContent = "$0"; el.equity.textContent = "EQUITY: --";
   el.input.disabled = el.send.disabled = el.crisisBtn.disabled = false;
+  if (useSonic) el.speakBtn.disabled = false;
   el.newBtn.disabled = true;
   renderTimer(); renderMeter();
 
@@ -275,7 +286,7 @@ function endRound(accepted) {
 
   if (sonicInstance) { sonicInstance.stop(); sonicInstance = null; }
 
-  el.input.disabled = el.send.disabled = el.crisisBtn.disabled = true;
+  el.input.disabled = el.send.disabled = el.crisisBtn.disabled = el.speakBtn.disabled = true;
   el.newBtn.disabled = false;
 
   setTimeout(() => {
@@ -312,6 +323,28 @@ el.startBtn.addEventListener("click", startRound);
 el.newBtn.addEventListener("click", newStartup);
 el.crisisBtn.addEventListener("click", triggerCrisis);
 
+// Push-to-talk: mousedown/touchstart = start speaking, mouseup/touchend = stop
+function beginSpeak() {
+  if (state.phase !== "playing") return;
+  if (useSonic && sonicInstance) {
+    el.speakBtn.classList.add("is-active");
+    el.speakBtn.textContent = "SPEAKING... [SPACE]";
+    sonicInstance.startSpeaking().catch(() => {});
+  }
+}
+function endSpeak() {
+  if (useSonic && sonicInstance) {
+    el.speakBtn.classList.remove("is-active");
+    el.speakBtn.textContent = "HOLD TO SPEAK [SPACE]";
+    sonicInstance.stopSpeaking();
+  }
+}
+el.speakBtn.addEventListener("mousedown",   beginSpeak);
+el.speakBtn.addEventListener("touchstart",  (e) => { e.preventDefault(); beginSpeak(); }, { passive: false });
+el.speakBtn.addEventListener("mouseup",     endSpeak);
+el.speakBtn.addEventListener("mouseleave",  endSpeak);
+el.speakBtn.addEventListener("touchend",    endSpeak);
+
 el.muteBtn.addEventListener("click", () => {
   sfx.setMuted(!sfx.isMuted());
   el.muteBtn.textContent = `SOUND: ${sfx.isMuted() ? "OFF" : "ON"} [M]`;
@@ -338,8 +371,11 @@ document.addEventListener("keydown", (e) => {
   if (k === "m") el.muteBtn.click();
   else if (k === "c") triggerCrisis();
   else if (k === "n") newStartup();
+  else if (k === " " && !e.repeat) { e.preventDefault(); beginSpeak(); }
 });
-
+document.addEventListener("keyup", (e) => {
+  if (e.key === " ") endSpeak();
+});
 // ---------- boot ----------
 renderMeter(); renderTimer(); renderAvatar();
 detectMode().then(() => el.startBtn.focus());
