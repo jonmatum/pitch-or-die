@@ -186,12 +186,25 @@ class GameSession {
   }
 
   audioInputEvent(audioChunk, contentName) {
+    // audioChunk may arrive as a Buffer, ArrayBuffer, or Socket.IO Buffer object
+    let buf;
+    if (Buffer.isBuffer(audioChunk)) {
+      buf = audioChunk;
+    } else if (audioChunk instanceof ArrayBuffer) {
+      buf = Buffer.from(audioChunk);
+    } else if (audioChunk?.buffer instanceof ArrayBuffer) {
+      // TypedArray (Int16Array etc.)
+      buf = Buffer.from(audioChunk.buffer, audioChunk.byteOffset, audioChunk.byteLength);
+    } else {
+      // Socket.IO binary message arrives as { type: 'Buffer', data: [...] }
+      buf = Buffer.from(audioChunk?.data ?? audioChunk);
+    }
     return {
       event: {
         audioInput: {
           promptName: this.promptName,
           contentName,
-          content: Buffer.from(audioChunk).toString("base64"),
+          content: buf.toString("base64"),
         },
       },
     };
@@ -235,34 +248,48 @@ class GameSession {
   }
 
   handleOutputEvent(event) {
-    const e = event?.chunk?.bytes
-      ? JSON.parse(Buffer.from(event.chunk.bytes).toString("utf-8"))
-      : event;
+    // The bidirectional stream wraps events in chunk.bytes (base64)
+    let e = event;
+    if (event?.chunk?.bytes) {
+      try {
+        e = JSON.parse(Buffer.from(event.chunk.bytes).toString("utf-8"));
+      } catch (_) { return; }
+    }
 
-    // Audio output
-    if (e?.event?.audioOutput?.content) {
-      const pcm = Buffer.from(e.event.audioOutput.content, "base64");
+    // Audio output — base64-encoded PCM
+    const audioContent = e?.event?.audioOutput?.content
+      ?? e?.audioOutput?.content;
+    if (audioContent) {
+      const pcm = Buffer.from(audioContent, "base64");
       this.socket.emit("audio_output", pcm);
     }
 
     // Text transcript
-    if (e?.event?.textOutput?.content) {
-      this.socket.emit("transcript", { role: "assistant", text: e.event.textOutput.content });
+    const textContent = e?.event?.textOutput?.content
+      ?? e?.textOutput?.content;
+    if (textContent) {
+      this.socket.emit("transcript", { role: "assistant", text: textContent });
     }
 
     // Tool use
-    if (e?.event?.toolUse) {
-      const { toolName, toolUseId, content } = e.event.toolUse;
+    const toolUse = e?.event?.toolUse ?? e?.toolUse;
+    if (toolUse) {
+      const { toolName, toolUseId, content } = toolUse;
       try {
-        const args = JSON.parse(content);
+        const args = typeof content === "string" ? JSON.parse(content) : content;
         this.socket.emit("tool_call", { name: toolName, args });
-        // Send tool result back so the model can continue
         this.enqueueToolResult(toolUseId, toolName, args);
       } catch (_) {}
     }
 
+    // Content block delta with text
+    const delta = e?.event?.contentBlockDelta?.delta ?? e?.contentBlockDelta?.delta;
+    if (delta?.text) {
+      this.socket.emit("transcript", { role: "assistant", text: delta.text });
+    }
+
     // Session complete
-    if (e?.event?.sessionComplete) {
+    if (e?.event?.sessionComplete !== undefined || e?.sessionComplete !== undefined) {
       this.socket.emit("session_ended");
       this.closed = true;
     }
