@@ -1,0 +1,148 @@
+# Deploy pipeline for Pitch or Die
+#
+# Triggers:
+#   push to main -> full deploy (cdk synth, cdk deploy)
+#   pull_request  -> lint + synth only (no deploy, no AWS credentials needed)
+#
+# Authentication: GitHub OIDC -> AWS IAM role (no long-lived keys stored in secrets).
+# The IAM role is created separately via bootstrap; its ARN is stored in
+# the repository secret AWS_DEPLOY_ROLE_ARN.
+#
+# Required repository secrets:
+#   AWS_DEPLOY_ROLE_ARN   - ARN of the IAM role to assume via OIDC
+#   AWS_REGION            - Target region (e.g. us-east-1)
+#
+# Required repository variable (optional, defaults to us-east-1):
+#   AWS_REGION
+
+name: deploy
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  id-token: write   # required for OIDC token request
+  contents: read    # read the repo
+
+env:
+  NODE_VERSION: "20"
+  AWS_REGION: ${{ secrets.AWS_REGION || 'us-east-1' }}
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # lint: runs on every push and PR; never needs AWS credentials
+  # ---------------------------------------------------------------------------
+  lint:
+    name: lint and type-check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: infra/package-lock.json
+
+      - name: install infra dependencies
+        run: npm ci
+        working-directory: infra
+
+      - name: type-check
+        run: npx tsc --noEmit
+        working-directory: infra
+
+      - name: validate web js (node syntax check)
+        run: |
+          for f in web/js/*.js; do
+            node --input-type=module --check < "$f" && echo "ok $f"
+          done
+
+  # ---------------------------------------------------------------------------
+  # synth: CDK synth without deploying; validates the template on every push/PR
+  # ---------------------------------------------------------------------------
+  synth:
+    name: cdk synth
+    needs: lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: infra/package-lock.json
+
+      - name: install infra dependencies
+        run: npm ci
+        working-directory: infra
+
+      - name: install cdk
+        run: npm install -g aws-cdk
+        working-directory: infra
+
+      - name: cdk synth (no credentials needed)
+        run: cdk synth --app "npx ts-node --prefer-ts-exts src/app.ts" --quiet
+        working-directory: infra
+        env:
+          CDK_DEFAULT_ACCOUNT: "000000000000"
+          CDK_DEFAULT_REGION: ${{ env.AWS_REGION }}
+
+  # ---------------------------------------------------------------------------
+  # deploy: runs only on push to main; assumes the OIDC role, deploys the stack
+  # ---------------------------------------------------------------------------
+  deploy:
+    name: cdk deploy
+    needs: synth
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    environment: production
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false   # never cancel an in-flight deploy
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: infra/package-lock.json
+
+      - name: configure AWS credentials via OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: pitch-or-die-deploy-${{ github.run_id }}
+          mask-aws-account-id: true
+
+      - name: install infra dependencies
+        run: npm ci
+        working-directory: infra
+
+      - name: install cdk
+        run: npm install -g aws-cdk
+
+      - name: cdk bootstrap (idempotent, safe to run every time)
+        run: cdk bootstrap --app "npx ts-node --prefer-ts-exts src/app.ts" --require-approval never
+        working-directory: infra
+
+      - name: cdk deploy
+        run: >
+          cdk deploy PitchOrDieStack
+          --app "npx ts-node --prefer-ts-exts src/app.ts"
+          --require-approval never
+          --outputs-file cdk-outputs.json
+        working-directory: infra
+
+      - name: print site url
+        run: |
+          url=$(jq -r '.PitchOrDieStack.SiteUrl' infra/cdk-outputs.json)
+          echo "Deployed to: $url"
+          echo "SITE_URL=$url" >> "$GITHUB_STEP_SUMMARY"
