@@ -6,3 +6,7 @@ node_modules/
 dist/
 __pycache__/
 .venv/
+infra/node_modules/
+infra/dist/
+infra/cdk.out/
+infra/cdk-outputs.json
