@@ -62,50 +62,65 @@ The model is the game engine, not only a voice layer.
 
 ## Architecture
 
-Deliberately minimal: no database, no RAG, no multi-agent setup. No backend server. Zero cost at idle.
+The stack is fully serverless. No backend exists unless a game session is active.
 
 ```mermaid
 flowchart TD
-    subgraph Browser["Browser (static SPA)"]
-        UI["Game UI\ntimer · offer · interest meter\ncrisis button · captions"]
-        Audio["Microphone capture\n& audio playback"]
-        Tools["Tool handler\nupdate_investor_interest\nmake_offer · close_deal"]
+    subgraph Client["Browser"]
+        UI["Game UI\ntimer - offer - interest meter\ncrisis button - captions"]
+        Mic["Microphone capture\n16 kHz PCM"]
+        Speaker["Audio playback\n24 kHz PCM"]
+        SIO["Socket.IO client\ninvestor-sonic.js"]
     end
 
     subgraph AWS["AWS (serverless)"]
-        CF["CloudFront\nHTTPS · OAC · TLS 1.2+\nsecurity headers"]
-        S3["S3\nprivate · versioned\naccess logging"]
-        Cognito["Cognito Identity Pool\ntemporary STS credentials\nscoped IAM role"]
-        Bedrock["Amazon Bedrock\nNova 2.5 Sonic"]
+        CF["CloudFront\nHTTPS - OAC - TLS 1.2+\nsecurity headers\n/socket.io/* and /health to ALB"]
+        S3["S3\nprivate - versioned\naccess logging"]
+        ALB["Application Load Balancer"]
+
+        subgraph ECS["ECS Fargate (Node.js server)"]
+            Server["server.js\nSocket.IO + Express\n/health endpoint"]
+        end
+
+        Bedrock["Amazon Bedrock\nNova 2.5 Sonic\namazon.nova-2-5-sonic"]
+        TaskRole["Fargate Task Role\nbedrock:InvokeModelWithBidirectionalStream\non exact model ARN only"]
     end
 
-    User["Player"] -->|speaks| Audio
+    Player["Player"] -->|speaks| Mic
     Audience["Audience"] -->|presses crisis button| UI
 
-    CF -->|serves static files| Browser
-    S3 -->|origin| CF
+    CF -->|static files| S3
+    CF -->|/socket.io/*| ALB
+    CF -->|/health| ALB
+    ALB --> Server
 
-    Browser -->|GetCredentialsForIdentity| Cognito
-    Cognito -->|15-min STS token\nbedrock:InvokeModelWithBidirectionalStream only| Browser
+    Mic --> SIO
+    SIO -->|WebSocket| CF
+    Server -->|SigV4 HTTP/2\nbidirectional stream| Bedrock
+    Bedrock -->|audio chunks + tool calls| Server
+    Server -->|audio_output event| SIO
+    Server -->|tool_call event| SIO
+    SIO --> Speaker
+    SIO -->|applyTool| UI
 
-    Audio -->|SigV4-signed WebSocket\nbidirectional audio stream| Bedrock
-    Bedrock -->|speech response + tool calls| Audio
-    Bedrock -->|tool calls| Tools
-    Tools -->|game state updates| UI
+    TaskRole -.->|assumed by| ECS
 
-    style Browser fill:#1b2740,stroke:#ff9900,color:#f5f1e6
+    style Client fill:#1b2740,stroke:#ff9900,color:#f5f1e6
     style AWS fill:#0b1020,stroke:#35c8ff,color:#f5f1e6
+    style ECS fill:#161e2b,stroke:#ff9900,color:#f5f1e6
     style Bedrock fill:#232f3e,stroke:#39ff88,color:#f5f1e6
-    style Cognito fill:#232f3e,stroke:#ffd400,color:#f5f1e6
+    style TaskRole fill:#232f3e,stroke:#ffd400,color:#f5f1e6
 ```
 
-Application code owns the timer and crisis events for predictable behavior. The model calls three tools:
+Application code owns the timer and crisis events. The model calls three tools which update game state in real time:
 
 ```
 update_investor_interest(score, reason)
 make_offer(investment, equity)
 close_deal(accepted, reason)
 ```
+
+**Mode detection:** `main.js` probes `/health` at boot. If the ECS server responds, the game runs on Nova 2.5 Sonic (voice + tools). If not, it falls back to the scripted mock investor so the demo always works.
 
 ## Generating screenshots
 
@@ -114,10 +129,26 @@ Screenshots are generated automatically with Playwright against the live site:
 ```bash
 python3 scripts/screenshot.py
 # or against a local server:
-python3 scripts/screenshot.py --url http://localhost:8765 --out docs/screenshots
+python3 scripts/screenshot.py --url http://localhost:3000 --out docs/screenshots
 ```
 
 Requires `playwright` (`pip install playwright && playwright install chromium`).
+
+## Running locally
+
+```bash
+# 1. Install server dependencies
+cd server && npm install
+
+# 2. Set environment variables
+cp .env.example .env   # edit AWS_REGION and NOVA_SONIC_MODEL_ID
+
+# 3. Start the server (serves the frontend too)
+npm start
+# open http://localhost:3000
+```
+
+AWS credentials must be available via the default provider chain. The server needs `bedrock:InvokeModelWithBidirectionalStream` on `amazon.nova-2-5-sonic`.
 
 ## Documentation
 
