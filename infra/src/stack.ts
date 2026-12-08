@@ -16,10 +16,10 @@
  * Security:
  *   - S3 private, OAC, SSL-only, versioned, access logging.
  *   - CloudFront TLS 1.2+, HSTS, CSP, X-Frame DENY.
- *   - Fargate task role: bedrock:InvokeModelWithBidirectionalStream on the
- *     exact model ARN only.
- *   - ALB not public on port 80/443 for direct access — CloudFront only
- *     (enforced via security group: only CloudFront managed prefix list).
+ *   - Fargate task role: bedrock:InvokeModel and
+ *     bedrock:InvokeModelWithBidirectionalStream on the exact model ARN only.
+ *   - NOTE: the ALB is internet-facing on port 80 and is not yet restricted to
+ *     CloudFront (no prefix-list or origin-secret check).
  *   - No SSH, no bastion, no console access.
  */
 
@@ -88,6 +88,7 @@ export class PitchOrDieStack extends cdk.Stack {
       resource: "foundation-model",
       resourceName: NOVA_SONIC_MODEL_ID,
       arnFormat: cdk.ArnFormat.SLASH_RESOURCE_NAME,
+      account: "",   // foundation-model ARNs have no account id; the default would never match
     });
 
     const taskRole = new iam.Role(this, "TaskRole", {
@@ -97,7 +98,8 @@ export class PitchOrDieStack extends cdk.Stack {
     taskRole.addToPolicy(new iam.PolicyStatement({
       sid: "AllowNovaSonicStream",
       effect: iam.Effect.ALLOW,
-      actions: ["bedrock:InvokeModelWithBidirectionalStream"],
+      // Bedrock authorizes the bidirectional stream call as both actions.
+      actions: ["bedrock:InvokeModel", "bedrock:InvokeModelWithBidirectionalStream"],
       resources: [novaModelArn],
     }));
 
@@ -105,7 +107,7 @@ export class PitchOrDieStack extends cdk.Stack {
       directory: path.join(__dirname, "../../"),  // repo root so Dockerfile can copy web/
       file: "server/Dockerfile",
       platform: ecr_assets.Platform.LINUX_AMD64,
-      exclude: ["infra/node_modules", "infra/dist", "infra/cdk.out", ".git", "docs/screenshots"],
+      exclude: ["**/node_modules", "infra/dist", "infra/cdk.out", ".git", "docs/screenshots", ".github"],
     });
 
     const cluster = new ecs.Cluster(this, "Cluster", { vpc, containerInsights: false });
@@ -165,7 +167,7 @@ export class PitchOrDieStack extends cdk.Stack {
         contentSecurityPolicy: {
           contentSecurityPolicy: [
             "default-src 'self'",
-            "script-src 'self' https://cdn.socket.io",
+            "script-src 'self'",
             "style-src 'self' https://fonts.googleapis.com",
             "font-src 'self' https://fonts.gstatic.com",
             "connect-src 'self' https://*.amazonaws.com wss://*.amazonaws.com",
