@@ -50,6 +50,9 @@ const enc       = new TextEncoder();
 // Guard rails: the socket endpoint is unauthenticated and every session costs money.
 const MAX_SESSIONS    = parseInt(process.env.MAX_SESSIONS    ?? "10",     10);
 const SESSION_MAX_MS  = parseInt(process.env.SESSION_MAX_MS  ?? "180000", 10);
+const MAX_PER_IP      = parseInt(process.env.MAX_SESSIONS_PER_IP ?? "5", 10);
+// Extra browser origins allowed to open a socket (comma-separated), besides the page's own host.
+const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS ?? "").split(",").map((o) => o.trim()).filter(Boolean);
 const MAX_AUDIO_CHUNK = 64 * 1024;   // bytes per audio_input message
 const MAX_TEXT_CHARS  = 500;
 
@@ -411,7 +414,29 @@ function parseStartup(payload) {
 // ---------------------------------------------------------------------------
 const app  = express();
 const http = createServer(app);
-const io   = new Server(http, { cors: { origin: "*" }, maxHttpBufferSize: 1e6 });
+
+// Browsers always send Origin on WebSocket upgrades. Accept only the page's own host
+// (CloudFront forwards the viewer Host header) or an explicitly allowed origin, so other
+// sites cannot open sessions on a visitor's behalf. Non-browser clients send no Origin and
+// are limited by the session caps and WAF instead.
+function originAllowed(req) {
+  const origin = req.headers.origin;
+  if (!origin) return true;
+  if (ALLOWED_ORIGINS.includes(origin)) return true;
+  try { return new URL(origin).host === req.headers.host; } catch (_) { return false; }
+}
+
+// The viewer address is the entry CloudFront appended; ALB appends the CloudFront edge after it.
+function clientIp(socket) {
+  const xff = String(socket.handshake.headers["x-forwarded-for"] ?? "").split(",").map((v) => v.trim()).filter(Boolean);
+  if (xff.length >= 2) return xff[xff.length - 2];
+  return xff[0] ?? socket.handshake.address;
+}
+
+const io = new Server(http, {
+  maxHttpBufferSize: 1e6,
+  allowRequest: (req, callback) => callback(null, originAllowed(req)),
+});
 
 if (WEB_DIR) app.use(express.static(WEB_DIR));
 else console.warn("web/ directory not found; serving API only");
@@ -435,9 +460,13 @@ io.on("connection", (socket) => {
     const startup = parseStartup(payload);
     if (!startup) { socket.emit("error", { message: "Invalid startup" }); return; }
     if (session) { session.close(); session = null; }
+    const ip = clientIp(socket);
+    const fromIp = [...activeSessions].filter((s) => s.ip === ip).length;
+    if (fromIp >= MAX_PER_IP) { socket.emit("error", { message: "Too many sessions from your address" }); return; }
     if (activeSessions.size >= MAX_SESSIONS) { socket.emit("error", { message: "Server busy, try again shortly" }); return; }
     log(`start_session: ${startup.name}`);
     const current = new GameSession(socket, startup);
+    current.ip = ip;
     session = current;
     await current.open();
     if (session === current) session = null;
