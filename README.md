@@ -56,13 +56,13 @@ The model is the game engine, not only a voice layer.
 | --- | --- |
 | Native speech-to-speech | Natural investor negotiation |
 | Bidirectional streaming | Real-time conversation |
-| Barge-in handling | Player can interrupt and challenge the investor |
+| Barge-in handling | The server forwards the model's interrupt signal and the browser drops queued investor audio |
 | Tool calling | Update valuation, offers and game state |
 | Context retention | Negotiation adapts to earlier arguments |
 
 ## Architecture
 
-The stack is fully serverless. No backend exists unless a game session is active.
+The frontend is static (S3 and CloudFront). A single Fargate task runs the Node.js backend, which holds one Bedrock stream per player.
 
 ```mermaid
 flowchart TD
@@ -120,7 +120,32 @@ make_offer(investment, equity)
 close_deal(accepted, reason)
 ```
 
-**Mode detection:** `main.js` probes `/health` at boot. If the ECS server responds, the game runs on Nova 2.5 Sonic (voice + tools). If not, it falls back to the scripted mock investor so the demo always works.
+**Mode detection:** `main.js` probes `/health` at boot and expects `{"status":"ok"}`. If the backend answers, the game runs on Nova 2.5 Sonic (voice + tools). If not, or if a live session fails mid-round, it falls back to the scripted mock investor so the demo always works.
+
+## How a voice turn works
+
+The player holds the speak button (or SPACE) and talks. Release ends the turn.
+
+1. The browser captures the microphone while the button is held and sends 16 kHz, 16-bit PCM chunks over Socket.IO.
+2. The server forwards them to Bedrock as `audioInput` events.
+3. On release the server sends 1.5 seconds of silence and closes the audio block. Nova Sonic detects the end of a turn from silence in the stream; closing the block alone does not make it answer.
+4. The model calls the game tools (`update_investor_interest`, `make_offer`, `close_deal`) and then speaks. The server returns each tool result after the tool block ends, as the AWS samples do.
+5. Investor audio (24 kHz PCM) is scheduled back to back in the browser. Captions come from the model's speculative text.
+
+Typed pitches and the crisis message are sent as interactive text turns, followed by the same silence burst. The server also sends a silence heartbeat every 3 seconds while idle, because Bedrock aborts a stream that receives no audio for about 55 seconds.
+
+The Socket.IO client is loaded from the backend (`/socket.io/socket.io.js`), not from a CDN. The minified ESM build on cdn.socket.io mangles the binary placeholder key and silently breaks all audio.
+
+## Server guard rails
+
+The socket endpoint has no login, and each session calls a paid model. The server limits exposure with:
+
+| Setting | Default | Purpose |
+| --- | --- | --- |
+| `MAX_SESSIONS` | 10 | Concurrent Bedrock sessions per task |
+| `SESSION_MAX_MS` | 180000 | Hard cap on one session |
+
+It also validates every socket payload, caps text at 500 characters and audio chunks at 64 KB, and closes sessions cleanly on SIGTERM. See [Security](SECURITY.md) for known gaps.
 
 ## Generating screenshots
 
@@ -141,14 +166,16 @@ Requires `playwright` (`pip install playwright && playwright install chromium`).
 cd server && npm install
 
 # 2. Set environment variables
-cp .env.example .env   # edit AWS_REGION and NOVA_SONIC_MODEL_ID
+cp .env.example .env   # edit AWS_REGION and NOVA_SONIC_MODEL_ID if needed
 
 # 3. Start the server (serves the frontend too)
 npm start
 # open http://localhost:3000
 ```
 
-AWS credentials must be available via the default provider chain. The server needs `bedrock:InvokeModelWithBidirectionalStream` on `amazon.nova-2-5-sonic`.
+AWS credentials must be available via the default provider chain. The server needs `bedrock:InvokeModel` and `bedrock:InvokeModelWithBidirectionalStream` on `amazon.nova-2-5-sonic`; Bedrock checks both. Set `DEBUG_EVENTS=1` to log every model event.
+
+Push-to-talk needs microphone permission. Without voice, type a pitch and press Enter.
 
 ## Documentation
 

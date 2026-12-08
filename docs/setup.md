@@ -1,6 +1,6 @@
 # Setup
 
-The application code is not in the repository yet. This page lists the prerequisites so that anyone can prepare an environment before the code lands.
+This page lists the prerequisites for running Pitch or Die locally and in AWS.
 
 ## Prerequisites
 
@@ -12,14 +12,18 @@ The application code is not in the repository yet. This page lists the prerequis
 
 ## Configuration
 
-Copy `.env.example` to `.env` and fill in the values. `.env` is ignored by git.
+Copy `server/.env.example` to `server/.env` and fill in the values. `.env` is ignored by git.
 
 | Variable | Description |
 | --- | --- |
 | AWS_REGION | Region where Nova 2.5 Sonic is enabled |
 | NOVA_SONIC_MODEL_ID | Bedrock model ID, taken from the model card |
-| ROUND_SECONDS | Length of a round, default 60 |
-| CRISIS_AT_SECONDS | Elapsed second at which an automatic crisis fires, default 30 |
+| PORT | HTTP port, default 3000 |
+| MAX_SESSIONS | Maximum concurrent Bedrock sessions, default 10 |
+| SESSION_MAX_MS | Hard cap on one session in milliseconds, default 180000 |
+| DEBUG_EVENTS | Set to 1 to log every Bedrock output event |
+
+Round length and crisis timing are constants in `web/js/data.js`.
 
 ## Minimum IAM permissions
 
