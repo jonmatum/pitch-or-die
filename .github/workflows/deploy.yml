@@ -145,6 +145,8 @@ jobs:
         working-directory: infra
 
       - name: cdk deploy
+        env:
+          ALERT_EMAIL: ${{ vars.ALERT_EMAIL }}   # optional repository variable: enables the budget alert
         run: >
           cdk deploy PitchOrDieStack
           --app "npx tsx src/app.ts"
