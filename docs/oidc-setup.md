@@ -62,8 +62,9 @@ The CDK deploy needs:
 - CloudFormation full access (to create/update the stack)
 - S3 full access (bucket and deployment)
 - CloudFront full access (distribution and invalidation)
-- Cognito identity pool create/update
-- IAM create/update (for the Cognito unauth role)
+- ECS, ECR, EC2 and Elastic Load Balancing (Fargate service, ALB, VPC)
+- AWS WAF, Secrets Manager and Budgets (security controls)
+- IAM create/update (task role)
 - CDK bootstrap bucket read/write
 
 For a hackathon, `AdministratorAccess` is fastest. For production, scope it down.

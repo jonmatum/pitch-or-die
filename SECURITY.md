@@ -4,8 +4,13 @@ Do not open a public issue for a vulnerability. Use GitHub's private vulnerabili
 
 This is a hackathon project. It has not been hardened for production use. Do not expose the backend publicly without authentication and rate limiting, because each session invokes a billable Bedrock model.
 
+## Controls
+
+See "Security controls" in [docs/setup.md](docs/setup.md): origin lock between CloudFront and the load balancer, AWS WAF rate limits, no credentials in the browser, a WebSocket origin check, and session limits.
+
 ## Known gaps
 
-- The Socket.IO endpoint has no authentication. The server caps concurrent sessions and session length, but a determined client can still generate Bedrock cost.
-- The load balancer accepts direct traffic on port 80, not only traffic from CloudFront.
-- Socket.IO CORS allows any origin.
+- There is still no player login. The controls above bound cost but do not stop a determined abuser who rotates IP addresses.
+- Players behind one shared address (for example conference Wi-Fi) share the per-IP limits.
+- The load balancer speaks HTTP to CloudFront, not HTTPS.
+- Non-browser clients send no Origin header, so the origin check does not apply to them.

@@ -144,8 +144,10 @@ The socket endpoint has no login, and each session calls a paid model. The serve
 | --- | --- | --- |
 | `MAX_SESSIONS` | 10 | Concurrent Bedrock sessions per task |
 | `SESSION_MAX_MS` | 180000 | Hard cap on one session |
+| `MAX_SESSIONS_PER_IP` | 5 | Concurrent sessions per client address |
+| `ALLOWED_ORIGINS` | none | Extra browser origins allowed to connect, comma-separated |
 
-It also validates every socket payload, caps text at 500 characters and audio chunks at 64 KB, and closes sessions cleanly on SIGTERM. See [Security](SECURITY.md) for known gaps.
+The socket accepts browser connections only from the page's own host. The server also validates every socket payload, caps text at 500 characters and audio chunks at 64 KB, and closes sessions cleanly on SIGTERM. The AWS side adds a CloudFront-only load balancer, WAF rate limits and an optional budget alert. See [Security](SECURITY.md).
 
 ## Generating screenshots
 
