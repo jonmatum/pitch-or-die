@@ -3,44 +3,39 @@
  *
  * Bridges the browser to Amazon Nova 2.5 Sonic via bidirectional streaming.
  *
- * WHY MANUAL EVENT-STREAM FRAMING:
- *   The AWS JS SDK v3 schema serializer wraps the BidirectionalInputPayloadPart "bytes"
- *   blob as {"bytes":"base64..."} JSON instead of embedding the raw bytes as the event
- *   frame body. This is because the SDK's translateTraits() does not map bit 3 of the
- *   PartBody schema traits to "eventPayload", so the blob is treated as a regular struct
- *   member rather than the explicit event payload. Bedrock then receives structurally
- *   incorrect event frames and returns "No events to transform were found."
- *
- *   The fix is to build the event-stream wire format ourselves:
- *   1. Encode each event as UTF-8 JSON bytes.
- *   2. Frame them as AWS event-stream messages (prelude + headers + body + CRC32).
- *   3. Sign each frame with SigV4 event-stream signing (":chunk-signature" header).
- *   4. Send the signed frames over a raw HTTP/2 POST with the correct headers.
- *   5. Parse the response event-stream frames from Bedrock.
- *
- *   This matches what the Python bedrock-runtime SDK does natively.
+ * Uses the AWS SDK for all signing and HTTP/2 transport (proven to work).
+ * Event names follow the official Python SDK sample exactly.
+ * Push-to-talk: browser holds SPEAK button → mic streams → server streams to Bedrock.
+ * When button released → server closes audio block → Nova Sonic responds.
  *
  * Socket.IO events (browser → server):
  *   start_session   { startup }     open a new Bedrock session
  *   audio_input     Buffer          raw PCM (16 kHz, 16-bit, mono)
- *   inject_text     { text }        typed pitch, crisis message, timer end
+ *   stop_speaking                   close audio block, trigger model response
+ *   inject_text     { text }        typed pitch or crisis message
  *   end_session                     close the stream
  *
  * Socket.IO events (server → browser):
- *   session_ready                   session accepted audio
+ *   session_ready                   session accepted, speak button enabled
  *   audio_output    Buffer          24 kHz PCM to play
+ *   interrupted                     barge-in: drop any queued playback
  *   tool_call       { name, args }  model fired a tool
- *   transcript      { role, text }  caption text
+ *   transcript      { role, text }  caption text ("assistant" or "user")
  *   session_ended                   stream closed
  *   error           { message }
  */
 
-import { createServer }          from "http";
-import { Server }                from "socket.io";
-import express                   from "express";
-import http2                     from "http2";
-import { createHmac, createHash, randomUUID } from "crypto";
+import { createServer }   from "http";
+import { Server }         from "socket.io";
+import express            from "express";
+import {
+  BedrockRuntimeClient,
+  InvokeModelWithBidirectionalStreamCommand,
+} from "@aws-sdk/client-bedrock-runtime";
 import { fromNodeProviderChain } from "@aws-sdk/credential-providers";
+import { NodeHttp2Handler }      from "@smithy/node-http-handler";
+import { randomUUID }            from "crypto";
+import { existsSync }            from "fs";
 import { fileURLToPath }         from "url";
 import path                      from "path";
 import dotenv                    from "dotenv";
@@ -51,6 +46,36 @@ const REGION    = process.env.AWS_REGION           ?? "us-east-1";
 const PORT      = parseInt(process.env.PORT        ?? "3000", 10);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const enc       = new TextEncoder();
+
+// Guard rails: the socket endpoint is unauthenticated and every session costs money.
+const MAX_SESSIONS    = parseInt(process.env.MAX_SESSIONS    ?? "10",     10);
+const SESSION_MAX_MS  = parseInt(process.env.SESSION_MAX_MS  ?? "180000", 10);
+const MAX_AUDIO_CHUNK = 64 * 1024;   // bytes per audio_input message
+const MAX_TEXT_CHARS  = 500;
+
+// Nova Sonic decides a user turn is over by detecting silence in the audio stream.
+// Closing the audio block alone does not trigger a reply, and text turns are only
+// answered while audio frames are flowing. So after a turn we stream a short burst of
+// silence (100 ms of 16 kHz, 16-bit mono PCM per frame).
+const SILENCE_FRAME = Buffer.alloc(3200).toString("base64");
+const SILENCE_MS    = 1500;
+const DEBUG_EVENTS    = process.env.DEBUG_EVENTS === "1";   // log every Bedrock output event
+
+// The frontend lives in ./web inside the Docker image and in ../web in the repo.
+const WEB_DIR = [path.join(__dirname, "web"), path.join(__dirname, "..", "web")]
+  .find((dir) => existsSync(path.join(dir, "index.html")));
+
+// ---------------------------------------------------------------------------
+// Bedrock client  — HTTP/2 required, AWS SDK handles all SigV4 signing
+// ---------------------------------------------------------------------------
+const bedrock = new BedrockRuntimeClient({
+  region: REGION,
+  credentials: fromNodeProviderChain(),
+  requestHandler: new NodeHttp2Handler({
+    requestTimeout: 300_000,
+    sessionTimeout: 300_000,
+  }),
+});
 
 // ---------------------------------------------------------------------------
 // Investor system prompt
@@ -69,343 +94,197 @@ Rules:
 - Respond in the same language the founder speaks.
 
 You MUST call these tools after every founder turn:
-1. update_investor_interest(score, reason) — score 0–100, reason is a short phrase shown on screen
-2. make_offer(investment, equity) — your current offer in USD and equity percent
+1. update_investor_interest(score, reason) — score 0-100
+2. make_offer(investment, equity) — USD amount and equity percent
 
-Call close_deal(accepted, reason) only when:
-- Interest drops below 5 (walk out)
-- The founder lands an exceptional closing argument (interest above 90)
-- You receive a time-is-up message
+Call close_deal(accepted, reason) only when interest drops below 5 or exceeds 90, or on time-is-up.
 `.trim();
 
 // ---------------------------------------------------------------------------
 // Tool definitions
 // ---------------------------------------------------------------------------
+// Nova Sonic expects inputSchema.json as a JSON *string*, not an object.
+const schema = (properties, required) => JSON.stringify({ type: "object", properties, required });
+
 const TOOLS = [
   {
     toolSpec: {
       name: "update_investor_interest",
       description: "Update the investor interest score shown on screen.",
-      inputSchema: {
-        json: {
-          type: "object",
-          properties: {
-            score:  { type: "number", description: "Interest 0-100" },
-            reason: { type: "string", description: "Short reason for the UI" },
-          },
-          required: ["score", "reason"],
-        },
-      },
+      inputSchema: { json: schema({ score: { type: "number", description: "Interest 0-100" }, reason: { type: "string", description: "Short reason shown on screen" } }, ["score", "reason"]) },
     },
   },
   {
     toolSpec: {
       name: "make_offer",
       description: "Make or update the investment offer.",
-      inputSchema: {
-        json: {
-          type: "object",
-          properties: {
-            investment: { type: "number", description: "USD amount" },
-            equity:     { type: "number", description: "Equity percent" },
-          },
-          required: ["investment", "equity"],
-        },
-      },
+      inputSchema: { json: schema({ investment: { type: "number", description: "USD amount" }, equity: { type: "number", description: "Equity percent" } }, ["investment", "equity"]) },
     },
   },
   {
     toolSpec: {
       name: "close_deal",
       description: "Close the deal — accept or reject the pitch.",
-      inputSchema: {
-        json: {
-          type: "object",
-          properties: {
-            accepted: { type: "boolean", description: "Deal accepted?" },
-            reason:   { type: "string",  description: "Short reason for the UI" },
-          },
-          required: ["accepted", "reason"],
-        },
-      },
+      inputSchema: { json: schema({ accepted: { type: "boolean", description: "Deal accepted?" }, reason: { type: "string", description: "Short reason shown on screen" } }, ["accepted", "reason"]) },
     },
   },
 ];
 
 // ---------------------------------------------------------------------------
-// CRC32 implementation (AWS event-stream wire format requirement)
+// GameSession  — one per Socket.IO connection
 // ---------------------------------------------------------------------------
-const CRC_TABLE = (() => {
-  const t = new Uint32Array(256);
-  for (let i = 0; i < 256; i++) {
-    let c = i;
-    for (let j = 0; j < 8; j++) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
-    t[i] = c;
-  }
-  return t;
-})();
+const activeSessions = new Set();
 
-function crc32(buf) {
-  let c = 0xFFFFFFFF;
-  for (const b of buf) c = CRC_TABLE[(c ^ b) & 0xFF] ^ (c >>> 8);
-  return (c ^ 0xFFFFFFFF) >>> 0;
-}
-
-// ---------------------------------------------------------------------------
-// AWS event-stream frame encoder
-// Frame format: [4B total] [4B headers] [4B prelude-crc] [headers] [body] [4B msg-crc]
-// ---------------------------------------------------------------------------
-function encodeFrame(headers, body) {
-  // Encode headers
-  const headerBufs = [];
-  for (const [name, { type, value }] of Object.entries(headers)) {
-    const nameBuf = Buffer.from(name, "utf8");
-    headerBufs.push(Buffer.from([nameBuf.length]), nameBuf);
-    if (type === "string") {
-      const vBuf = Buffer.from(value, "utf8");
-      headerBufs.push(Buffer.from([7]), Buffer.from([(vBuf.length >> 8) & 0xFF, vBuf.length & 0xFF]), vBuf);
-    } else if (type === "binary") {
-      const vBuf = Buffer.isBuffer(value) ? value : Buffer.from(value);
-      headerBufs.push(Buffer.from([6]), Buffer.from([(vBuf.length >> 8) & 0xFF, vBuf.length & 0xFF]), vBuf);
-    } else if (type === "timestamp") {
-      const ms = BigInt(value instanceof Date ? value.getTime() : value);
-      const tBuf = Buffer.alloc(8);
-      tBuf.writeBigInt64BE(ms);
-      headerBufs.push(Buffer.from([8]), tBuf);
-    }
-  }
-  const headersBuf = Buffer.concat(headerBufs);
-  const bodyBuf    = Buffer.isBuffer(body) ? body : Buffer.from(body);
-  const totalLen   = 12 + headersBuf.length + bodyBuf.length + 4;
-  const prelude    = Buffer.alloc(8);
-  prelude.writeUInt32BE(totalLen, 0);
-  prelude.writeUInt32BE(headersBuf.length, 4);
-  const preludeCrc = crc32(prelude);
-  const preludeCrcBuf = Buffer.alloc(4); preludeCrcBuf.writeUInt32BE(preludeCrc, 0);
-  const msgWithoutCrc = Buffer.concat([prelude, preludeCrcBuf, headersBuf, bodyBuf]);
-  const msgCrc = crc32(msgWithoutCrc);
-  const msgCrcBuf = Buffer.alloc(4); msgCrcBuf.writeUInt32BE(msgCrc, 0);
-  return Buffer.concat([msgWithoutCrc, msgCrcBuf]);
-}
-
-// ---------------------------------------------------------------------------
-// SigV4 helpers
-// ---------------------------------------------------------------------------
-function hmac(key, data) {
-  return createHmac("sha256", key).update(data).digest();
-}
-function hashHex(data) {
-  return createHash("sha256").update(data).digest("hex");
-}
-
-function deriveSigningKey(secret, dateStamp, region, service) {
-  return hmac(hmac(hmac(hmac(`AWS4${secret}`, dateStamp), region), service), "aws4_request");
-}
-
-function signRequest({ method, host, path, headers, payloadHash, dateStamp, amzDate, region, service, secretKey, accessKey, sessionToken }) {
-  const sortedHeaders = Object.entries(headers).sort(([a], [b]) => a.localeCompare(b));
-  const canonicalHeaders = sortedHeaders.map(([k, v]) => `${k}:${v}\n`).join("");
-  const signedHeaders    = sortedHeaders.map(([k]) => k).join(";");
-  const canonicalRequest = `${method}\n${path}\n\n${canonicalHeaders}\n${signedHeaders}\n${payloadHash}`;
-  const credScope    = `${dateStamp}/${region}/${service}/aws4_request`;
-  const strToSign    = `AWS4-HMAC-SHA256\n${amzDate}\n${credScope}\n${hashHex(canonicalRequest)}`;
-  const signingKey   = deriveSigningKey(secretKey, dateStamp, region, service);
-  const signature    = createHmac("sha256", signingKey).update(strToSign).digest("hex");
-  const authorization = `AWS4-HMAC-SHA256 Credential=${accessKey}/${credScope}, SignedHeaders=${signedHeaders}, Signature=${signature}`;
-  return { authorization, signedHeaders, signature };
-}
-
-function signEventFrame(body, priorSig, dateMs, signingKey) {
-  const date = new Date(dateMs);
-  const amzDate = date.toISOString().replace(/[:\-]|\.\d{3}/g, "").slice(0, 15) + "Z";
-  const dataToSign = Buffer.concat([
-    Buffer.from("AWS4-HMAC-SHA256-PAYLOAD\n"),
-    Buffer.from(amzDate + "\n"),
-    Buffer.from(REGION + "/" + "bedrock" + "/aws4_request\n"),
-    Buffer.from(priorSig + "\n"),
-    Buffer.from(hashHex("") + "\n"),  // empty headers hash
-    Buffer.from(hashHex(body)),
-  ]);
-  return createHmac("sha256", signingKey).update(dataToSign).digest("hex");
-}
-
-// ---------------------------------------------------------------------------
-// AWS event-stream frame decoder
-// ---------------------------------------------------------------------------
-function* decodeFrames(buf) {
-  let offset = 0;
-  while (offset + 16 <= buf.length) {
-    const totalLen   = buf.readUInt32BE(offset);
-    if (totalLen > buf.length - offset || totalLen < 16) break;
-    const headersLen = buf.readUInt32BE(offset + 4);
-    const headerEnd  = offset + 12 + headersLen;
-    const bodyStart  = headerEnd;
-    const bodyEnd    = offset + totalLen - 4;
-    const bodyBytes  = buf.slice(bodyStart, bodyEnd);
-
-    // Parse headers
-    const hdrs = {};
-    let hp = offset + 12;
-    while (hp < headerEnd) {
-      const nameLen = buf[hp++];
-      const name    = buf.slice(hp, hp + nameLen).toString("utf8"); hp += nameLen;
-      const htype   = buf[hp++];
-      if (htype === 7) {
-        const vlen = buf.readUInt16BE(hp); hp += 2;
-        hdrs[name] = buf.slice(hp, hp + vlen).toString("utf8"); hp += vlen;
-      } else if (htype === 6) {
-        const vlen = buf.readUInt16BE(hp); hp += 2;
-        hdrs[name] = buf.slice(hp, hp + vlen); hp += vlen;
-      } else if (htype === 8) {
-        hp += 8; // timestamp - skip
-      } else break;
-    }
-
-    yield { headers: hdrs, body: bodyBytes };
-    offset += totalLen;
-  }
-}
-
-// ---------------------------------------------------------------------------
-// GameSession  — one Bedrock session per Socket.IO connection
-// ---------------------------------------------------------------------------
 class GameSession {
   constructor(socket, startup) {
-    this.socket     = socket;
-    this.startup    = startup;
-    this.promptName = randomUUID();
-    this.audioName  = randomUUID();
-    this.isActive   = true;
-    this.h2client   = null;
-    this.req        = null;
-    this.pendingFrames = [];
-    this.reqReady   = false;
-    this.toolUseBuffer = {};
-    this._audioStarted = false;
+    this.socket      = socket;
+    this.startup     = startup;
+    this.promptName  = randomUUID();
+    this.audioCn     = randomUUID();
+    this.isActive    = true;
+    this.audioOpen   = false;
+    this._micBytes   = 0;          // microphone bytes sent in the current audio block
+    this._blockBytes = 0;          // all bytes (mic + silence) sent in the current audio block
+
+    // Output parsing state
+    this._role         = null;     // role of the content block being received
+    this._emitText     = true;     // false for the duplicate FINAL copy of assistant text
+    this._pendingTool  = null;     // toolUse waiting for its contentEnd
+
+    // Event queue + signal for the SDK async iterable
+    this._queue   = [];
+    this._resolve = null;
+    this._closed  = false;
+
+    // Bedrock aborts the stream after ~55 s without audio bytes, so idle players need a heartbeat.
+    this._lastAudioAt = Date.now();
+    this._keepAlive = setInterval(() => {
+      if (this.isActive && this.audioOpen && Date.now() - this._lastAudioAt > 3000) this._sendSilence(100);
+    }, 3000);
+
+    // Hard cap on session length so an abandoned tab cannot run up cost.
+    this._maxTimer = setTimeout(() => {
+      if (!this.isActive) return;
+      this.socket.emit("session_ended");
+      this.close();
+    }, SESSION_MAX_MS);
   }
 
-  // ---- enqueue a serialized event frame ----
-  _sendFrame(eventObj) {
-    if (!this.isActive) return;
-    const bytes = enc.encode(JSON.stringify(eventObj));
-    this.pendingFrames.push(bytes);
-    this._flush();
+  // ---- enqueue an event for Bedrock ----
+  _enqueue(eventObj) {
+    if (this._closed) return;
+    this._queue.push({ chunk: { bytes: enc.encode(JSON.stringify(eventObj)) } });
+    this._wake();
   }
 
-  _flush() {
-    if (!this.reqReady || !this.req || !this.isActive) return;
-    while (this.pendingFrames.length > 0) {
-      const bytes = this.pendingFrames.shift();
-      // Simple unsigned frame (Bedrock accepts unsigned frames for now)
-      const frame = encodeFrame({
-        ":event-type":   { type: "string", value: "chunk" },
-        ":content-type": { type: "string", value: "application/json" },
-        ":message-type": { type: "string", value: "event" },
-      }, bytes);
-      this.req.write(frame);
-    }
+  _wake() {
+    if (this._resolve) { const r = this._resolve; this._resolve = null; r(); }
   }
 
-  // ---- convenience: send a text turn (triggers model response) ----
-  _sendText(text) {
+  // ---- async iterable the SDK consumes ----
+  _makeIterable() {
+    const session = this;
+    return {
+      [Symbol.asyncIterator]: () => ({
+        next: async () => {
+          while (true) {
+            if (session._queue.length > 0) {
+              return { value: session._queue.shift(), done: false };
+            }
+            if (session._closed) return { value: undefined, done: true };
+            await new Promise(r => { session._resolve = r; });
+          }
+        },
+      }),
+    };
+  }
+
+  // ---- send helpers (event names follow the official Nova 2 Sonic samples) ----
+  // interactive=true makes the model answer (user turns); false is context only (system prompt).
+  _sendText(text, role, interactive) {
     const cn = randomUUID();
-    this._sendFrame({ event: { contentStart: { promptName: this.promptName, contentName: cn, type: "TEXT", interactive: false, role: "USER", textInputConfiguration: { mediaType: "text/plain" } } } });
-    this._sendFrame({ event: { textInput:    { promptName: this.promptName, contentName: cn, content: text } } });
-    this._sendFrame({ event: { contentEnd:   { promptName: this.promptName, contentName: cn } } });
+    this._enqueue({ event: { contentStart: { promptName: this.promptName, contentName: cn, type: "TEXT", interactive, role, textInputConfiguration: { mediaType: "text/plain" } } } });
+    this._enqueue({ event: { textInput:    { promptName: this.promptName, contentName: cn, content: text } } });
+    this._enqueue({ event: { contentEnd:   { promptName: this.promptName, contentName: cn } } });
+  }
+
+  _openAudioBlock() {
+    this._enqueue({ event: { contentStart: { promptName: this.promptName, contentName: this.audioCn, type: "AUDIO", interactive: true, role: "USER", audioInputConfiguration: { audioType: "SPEECH", encoding: "base64", mediaType: "audio/lpcm", sampleRateHertz: 16000, sampleSizeBits: 16, channelCount: 1 } } } });
+    this.audioOpen   = true;
+    this._micBytes   = 0;
+    this._blockBytes = 0;
+  }
+
+  _sendSilence(ms) {
+    if (!this.audioOpen) return;
+    this._lastAudioAt = Date.now();
+    for (let i = 0; i < Math.ceil(ms / 100); i++) {
+      this._enqueue({ event: { audioInput: { promptName: this.promptName, contentName: this.audioCn, content: SILENCE_FRAME } } });
+      this._blockBytes += 3200;
+    }
   }
 
   // ---- public API ----
+
   sendAudio(chunk) {
-    if (!this.isActive) return;
+    if (!this.isActive || !this.audioOpen) return;
     let buf;
-    if (Buffer.isBuffer(chunk))                   buf = chunk;
+    if (Buffer.isBuffer(chunk))                    buf = chunk;
     else if (chunk instanceof ArrayBuffer)         buf = Buffer.from(chunk);
-    else if (chunk?.buffer instanceof ArrayBuffer) buf = Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
-    else                                           buf = Buffer.from(chunk?.data ?? chunk);
-    this._sendFrame({ event: { audioInput: { promptName: this.promptName, contentName: this.audioName, content: buf.toString("base64") } } });
+    else if (ArrayBuffer.isView(chunk))            buf = Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+    else return;
+    if (buf.length === 0 || buf.length > MAX_AUDIO_CHUNK) return;
+    this._lastAudioAt = Date.now();
+    this._micBytes   += buf.length;
+    this._blockBytes += buf.length;
+    this._enqueue({ event: { audioInput: { promptName: this.promptName, contentName: this.audioCn, content: buf.toString("base64") } } });
+  }
+
+  stopSpeaking() {
+    // Nothing was streamed since the last release (e.g. a tap): do not send an empty turn.
+    if (!this.isActive || !this.audioOpen || this._micBytes === 0) return;
+    // Trailing silence lets the model's turn detection fire, then close the block.
+    this._sendSilence(SILENCE_MS);
+    this._enqueue({ event: { contentEnd: { promptName: this.promptName, contentName: this.audioCn } } });
+    this.audioOpen = false;
+    // Open a fresh block for the next push-to-talk turn.
+    this.audioCn = randomUUID();
+    this._openAudioBlock();
   }
 
   sendText(text) {
-    this._sendText(text);
+    if (!this.isActive) return;
+    // Text is sent as its own interactive USER block; the audio block stays open and
+    // a burst of silence gets the model to answer it.
+    this._sendText(text, "USER", true);
+    this._sendSilence(SILENCE_MS);
   }
 
   close() {
-    if (!this.isActive) return;
+    if (this._closed) return;
+    clearTimeout(this._maxTimer);
+    clearInterval(this._keepAlive);
+    activeSessions.delete(this);
     this.isActive = false;
-    if (this.reqReady && this.req) {
-      this._sendFrame({ event: { contentEnd:  { promptName: this.promptName, contentName: this.audioName } } });
-      this._sendFrame({ event: { promptEnd:   { promptName: this.promptName } } });
-      this._sendFrame({ event: { sessionEnd:  {} } });
-      // End frame
-      const endFrame = encodeFrame({}, Buffer.alloc(0));
-      this.req.write(endFrame);
-      this.req.end();
+    if (this.audioOpen) {
+      // Bedrock rejects closing an audio block that never received data.
+      if (this._blockBytes === 0) this._sendSilence(100);
+      this._enqueue({ event: { contentEnd: { promptName: this.promptName, contentName: this.audioCn } } });
+      this.audioOpen = false;
     }
-    setTimeout(() => { try { this.h2client?.destroy(); } catch (_) {} }, 2000);
+    this._enqueue({ event: { promptEnd: { promptName: this.promptName } } });
+    this._enqueue({ event: { sessionEnd: {} } });
+    this._closed = true;   // set after the closing events so they are still flushed
+    this._wake();
   }
 
-  // ---- open the HTTP/2 stream to Bedrock ----
+  // ---- open the Bedrock session ----
   async open() {
-    const creds   = await fromNodeProviderChain()();
-    const host    = `bedrock-runtime.${REGION}.amazonaws.com`;
-    const urlPath = `/model/${encodeURIComponent(MODEL_ID)}/invoke-with-bidirectional-stream`;
+    activeSessions.add(this);
 
-    const now        = new Date();
-    const amzDate    = now.toISOString().replace(/[:\-]|\.\d{3}/g, "").slice(0, 15) + "Z";
-    const dateStamp  = amzDate.slice(0, 8);
-
-    const reqHeaders = {
-      "content-type":           "application/vnd.amazon.eventstream",
-      "x-amzn-bedrock-accept":  "application/vnd.amazon.eventstream",
-      "x-amz-content-sha256":   "STREAMING-AWS4-HMAC-SHA256-EVENTS",
-      "x-amz-date":             amzDate,
-      "host":                   host,
-    };
-    if (creds.sessionToken) {
-      reqHeaders["x-amz-security-token"] = creds.sessionToken;
-    }
-
-    const { authorization } = signRequest({
-      method:      "POST",
-      host,
-      path:        urlPath,
-      headers:     reqHeaders,
-      payloadHash: "STREAMING-AWS4-HMAC-SHA256-EVENTS",
-      dateStamp,
-      amzDate,
-      region:      REGION,
-      service:     "bedrock",
-      secretKey:   creds.secretAccessKey,
-      accessKey:   creds.accessKeyId,
-      sessionToken: creds.sessionToken,
-    });
-
-    this.h2client = http2.connect(`https://${host}`);
-    this.h2client.on("error", (err) => {
-      if (this.isActive) this.socket.emit("error", { message: `HTTP/2: ${err.message}` });
-    });
-
-    const h2headers = {
-      ":method":               "POST",
-      ":path":                 urlPath,
-      "content-type":          "application/vnd.amazon.eventstream",
-      "x-amzn-bedrock-accept": "application/vnd.amazon.eventstream",
-      "x-amz-date":            amzDate,
-      authorization,
-    };
-    if (creds.sessionToken) h2headers["x-amz-security-token"] = creds.sessionToken;
-
-    this.req = this.h2client.request(h2headers);
-    this.req.on("error", (err) => {
-      if (this.isActive) this.socket.emit("error", { message: `Stream: ${err.message}` });
-    });
-
-    // Queue all setup events before the stream is confirmed ready
-    // Event names match the official Python SDK sample exactly.
-    this._sendFrame({ event: { sessionStart: { inferenceConfiguration: { maxTokens: 1024, topP: 0.9, temperature: 0.7 } } } });
-
-    // promptStart: audioType SPEECH required
-    this._sendFrame({ event: { promptStart: {
+    // Setup all events before the stream opens
+    this._enqueue({ event: { sessionStart: { inferenceConfiguration: { maxTokens: 1024, topP: 0.9, temperature: 0.7 } } } });
+    this._enqueue({ event: { promptStart: {
       promptName:                 this.promptName,
       textOutputConfiguration:    { mediaType: "text/plain" },
       audioOutputConfiguration:   { audioType: "SPEECH", encoding: "base64", mediaType: "audio/lpcm", sampleRateHertz: 24000, sampleSizeBits: 16, channelCount: 1, voiceId: "matthew" },
@@ -413,152 +292,118 @@ class GameSession {
       toolConfiguration:          { tools: TOOLS },
     } } });
 
-    // System prompt: sent as a SYSTEM role text content block
-    const sysCn = randomUUID();
-    this._sendFrame({ event: { contentStart: { promptName: this.promptName, contentName: sysCn, type: "TEXT", interactive: false, role: "SYSTEM", textInputConfiguration: { mediaType: "text/plain" } } } });
-    this._sendFrame({ event: { textInput:     { promptName: this.promptName, contentName: sysCn, content: buildSystemPrompt(this.startup) } } });
-    this._sendFrame({ event: { contentEnd:    { promptName: this.promptName, contentName: sysCn } } });
+    // System prompt as SYSTEM role text block (context only)
+    this._sendText(buildSystemPrompt(this.startup), "SYSTEM", false);
 
-    // Open audio content block (interactive:true — model responds when user stops speaking)
-    this._sendFrame({ event: { contentStart: { promptName: this.promptName, contentName: this.audioName, type: "AUDIO", interactive: true, role: "USER", audioInputConfiguration: { audioType: "SPEECH", encoding: "base64", mediaType: "audio/lpcm", sampleRateHertz: 16000, sampleSizeBits: 16, channelCount: 1 } } } });
+    // Open audio content block
+    this._openAudioBlock();
 
-    // Mark as ready and flush all queued frames
-    this.reqReady = true;
-    this._flush();
-
-    // Notify browser
+    // Notify browser — session is ready
     this.socket.emit("session_ready");
 
-    // Handle response
-    let responseBuffer = Buffer.alloc(0);
-    this.req.on("response", (respHeaders) => {
-      const status = respHeaders[":status"];
-      if (status !== 200) {
-        this.socket.emit("error", { message: `Bedrock HTTP ${status}` });
-      }
+    // Send the command and stream responses
+    const command = new InvokeModelWithBidirectionalStreamCommand({
+      modelId: MODEL_ID,
+      body:    this._makeIterable(),
     });
 
-    this.req.on("data", (chunk) => {
-      responseBuffer = Buffer.concat([responseBuffer, chunk]);
-      // Try to parse complete frames
-      let consumed = 0;
-      for (const frame of decodeFrames(responseBuffer)) {
-        this._handleFrame(frame);
-        consumed += 12 + (frame.body?.length ?? 0) + 4;
-        // Recalculate consumed using totalLen
+    try {
+      const response = await bedrock.send(command);
+      for await (const raw of response.body) {
+        if (!this.isActive) break;
+        this._handleResponse(raw);
       }
-      // Trim consumed bytes  
-      let offset = 0;
-      while (offset + 16 <= responseBuffer.length) {
-        const totalLen = responseBuffer.readUInt32BE(offset);
-        if (totalLen > responseBuffer.length - offset || totalLen < 16) break;
-        offset += totalLen;
-      }
-      responseBuffer = responseBuffer.slice(offset);
-    });
-
-    this.req.on("end", () => {
+      // Stream ended on its own (model finished or Bedrock closed it)
       if (this.isActive) this.socket.emit("session_ended");
-      this.isActive = false;
-    });
+    } catch (err) {
+      if (this.isActive) {
+        console.error(`[${this.socket.id}] Bedrock error:`, err.message);
+        this.socket.emit("error", { message: err.message });
+      }
+    } finally {
+      this.close();
+    }
   }
 
-  _handleFrame(frame) {
-    const { headers, body } = frame;
-    const msgType  = headers[":message-type"];
-    const exType   = headers[":exception-type"];
+  _handleResponse(raw) {
+    let e;
+    try {
+      e = raw?.chunk?.bytes
+        ? JSON.parse(Buffer.from(raw.chunk.bytes).toString("utf-8"))
+        : raw;
+    } catch (_) { return; }
 
-    if (msgType === "exception" || exType) {
-      let msg = "Bedrock error";
-      try { msg = JSON.parse(body.toString()).message ?? msg; } catch (_) {}
-      console.error(`[${this.socket.id}] Bedrock exception:`, msg);
-      this.socket.emit("error", { message: msg });
-      return;
+    const ev = e?.event ?? e;
+    if (!ev) return;
+    if (DEBUG_EVENTS) console.log(`[${this.socket.id}] <-`, JSON.stringify(ev).replace(/"content":"[A-Za-z0-9+/=]{40,}"/, '"content":"<audio>"').slice(0, 300));
+
+    // New content block: remember its role and whether its text should be shown.
+    if (ev.contentStart) {
+      this._role = ev.contentStart.role ?? null;
+      this._emitText = true;
+      if (ev.contentStart.additionalModelFields) {
+        try {
+          // SPECULATIVE text arrives ahead of the audio, FINAL repeats it afterwards.
+          const fields = JSON.parse(ev.contentStart.additionalModelFields);
+          this._emitText = fields.generationStage !== "FINAL";
+        } catch (_) {}
+      }
     }
 
-    if (body.length === 0) return; // end frame
-
-    let event;
-    try { event = JSON.parse(body.toString()); } catch (_) { return; }
-    const ev = event?.event ?? event;
-
-    // Audio
-    if (ev?.audioOutput?.content) {
-      if (!this._audioStarted) {
-        this._audioStarted = true;
-        this.socket.emit("audio_start");
-      }
+    // Audio output
+    if (ev.audioOutput?.content) {
       this.socket.emit("audio_output", Buffer.from(ev.audioOutput.content, "base64"));
     }
 
-    // Audio finished (turnEnd or modelTurnEnd signals end of audio)
-    if (ev?.turnEnd || ev?.modelTurnEnd) {
-      if (this._audioStarted) {
-        this._audioStarted = false;
-        this.socket.emit("audio_end");
+    // Text output: assistant caption, user speech recognition, or a barge-in marker
+    if (ev.textOutput?.content) {
+      const text = ev.textOutput.content;
+      if (/"interrupted"\s*:\s*true/.test(text)) {
+        this.socket.emit("interrupted");
+      } else if (this._role === "USER") {
+        this.socket.emit("transcript", { role: "user", text });
+      } else if (this._emitText) {
+        this.socket.emit("transcript", { role: "assistant", text });
       }
     }
 
-    // Text output
-    if (ev?.textOutput?.content) {
-      this.socket.emit("transcript", { role: "assistant", text: ev.textOutput.content });
+    // Tool use: Nova sends the call, then contentEnd (type TOOL); the result goes back after that.
+    if (ev.toolUse) {
+      this._pendingTool = ev.toolUse;
     }
-
-    // Incremental text delta
-    if (ev?.contentBlockDelta?.delta?.text) {
-      this.socket.emit("transcript", { role: "assistant", text: ev.contentBlockDelta.delta.text });
-    }
-
-    // Tool use start
-    if (ev?.toolUseStart) {
-      const { toolUseId, toolName } = ev.toolUseStart;
-      this.toolUseBuffer[toolUseId] = { toolName, content: "" };
-    }
-
-    // Tool use delta
-    if (ev?.contentBlockDelta?.delta?.toolUse) {
-      const { toolUseId, input } = ev.contentBlockDelta.delta.toolUse;
-      if (this.toolUseBuffer[toolUseId]) {
-        this.toolUseBuffer[toolUseId].content += (input ?? "");
-      }
-    }
-
-    // Tool use end
-    if (ev?.contentBlockStop) {
-      // Check if any pending tool uses
-      for (const [toolUseId, { toolName, content }] of Object.entries(this.toolUseBuffer)) {
-        try {
-          const args = JSON.parse(content);
-          this.socket.emit("tool_call", { name: toolName, args });
-          this._sendToolResult(toolUseId, args);
-        } catch (_) {}
-        delete this.toolUseBuffer[toolUseId];
-      }
-    }
-
-    // Inline tool use (non-streaming)
-    if (ev?.toolUse) {
-      const { toolName, toolUseId, content } = ev.toolUse;
+    if (ev.contentEnd?.type === "TOOL" && this._pendingTool) {
+      const { toolName, toolUseId, content } = this._pendingTool;
+      this._pendingTool = null;
       try {
-        const args = typeof content === "string" ? JSON.parse(content) : content;
+        const args = typeof content === "string" ? JSON.parse(content) : (content ?? {});
         this.socket.emit("tool_call", { name: toolName, args });
         this._sendToolResult(toolUseId, args);
-      } catch (_) {}
-    }
-
-    // Session complete
-    if (ev?.sessionComplete !== undefined) {
-      this.socket.emit("session_ended");
-      this.isActive = false;
+      } catch (err) {
+        console.error(`[${this.socket.id}] bad tool payload for ${toolName}:`, err.message);
+      }
     }
   }
 
   _sendToolResult(toolUseId, args) {
     const cn = randomUUID();
-    this._sendFrame({ event: { contentStart: { promptName: this.promptName, contentName: cn, type: "TEXT", interactive: false, role: "TOOL", toolResultInputConfiguration: { toolUseId, type: "TEXT", textInputConfiguration: { mediaType: "text/plain" } } } } });
-    this._sendFrame({ event: { textInput:    { promptName: this.promptName, contentName: cn, content: JSON.stringify({ success: true, ...args }) } } });
-    this._sendFrame({ event: { contentEnd:   { promptName: this.promptName, contentName: cn } } });
+    this._enqueue({ event: { contentStart: { promptName: this.promptName, contentName: cn, interactive: false, type: "TOOL", role: "TOOL", toolResultInputConfiguration: { toolUseId, type: "TEXT", textInputConfiguration: { mediaType: "text/plain" } } } } });
+    this._enqueue({ event: { toolResult: { promptName: this.promptName, contentName: cn, content: JSON.stringify({ success: true, ...args }) } } });
+    this._enqueue({ event: { contentEnd: { promptName: this.promptName, contentName: cn } } });
   }
+}
+
+// ---------------------------------------------------------------------------
+// Input validation (socket payloads come from untrusted browsers)
+// ---------------------------------------------------------------------------
+const clean = (value, max) =>
+  typeof value === "string" ? value.replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, max) : "";
+// Startup fields are interpolated inside quotes in the system prompt.
+const label = (value, max) => clean(value, max).replace(/"/g, "'");
+
+function parseStartup(payload) {
+  const name    = label(payload?.startup?.name, 80);
+  const tagline = label(payload?.startup?.tagline, 160);
+  return name ? { name, tagline } : null;
 }
 
 // ---------------------------------------------------------------------------
@@ -566,42 +411,61 @@ class GameSession {
 // ---------------------------------------------------------------------------
 const app  = express();
 const http = createServer(app);
-const io   = new Server(http, { cors: { origin: "*" }, maxHttpBufferSize: 1e7 });
+const io   = new Server(http, { cors: { origin: "*" }, maxHttpBufferSize: 1e6 });
 
-app.use(express.static(path.join(__dirname, "web")));
+if (WEB_DIR) app.use(express.static(WEB_DIR));
+else console.warn("web/ directory not found; serving API only");
 app.get("/health", (_, res) => res.json({ status: "ok", model: MODEL_ID, region: REGION }));
 
 io.on("connection", (socket) => {
   let session = null;
-  console.log(`[${socket.id}] connected`);
-
-  socket.on("start_session", async ({ startup }) => {
-    if (session) { session.close(); session = null; }
-    console.log(`[${socket.id}] start_session: ${startup.name}`);
-    session = new GameSession(socket, startup);
-    try { await session.open(); }
-    catch (err) {
-      console.error(`[${socket.id}] open error:`, err.message);
-      socket.emit("error", { message: err.message });
+  const log = (msg) => console.log(`[${socket.id}] ${msg}`);
+  // Never let a malformed event take the process down.
+  const safe = (fn) => (...args) => {
+    try {
+      const out = fn(...args);
+      if (out?.catch) out.catch((err) => console.error(`[${socket.id}] handler error:`, err.message));
+    } catch (err) {
+      console.error(`[${socket.id}] handler error:`, err.message);
     }
-  });
+  };
+  log("connected");
 
-  socket.on("audio_input",  (chunk)        => session?.sendAudio(chunk));
-  socket.on("start_speaking", ()           => { /* audio already streaming via audio_input */ });
-  socket.on("stop_speaking",  ()           => {
-    // Close current audio block and reopen — this signals end-of-turn to Nova Sonic
-    if (!session?.isActive) return;
-    console.log(`[${socket.id}] stop_speaking — closing audio block`);
-    session._sendFrame({ event: { contentEnd:    { promptName: session.promptName, contentName: session.audioName } } });
-    // Reopen audio block for next turn
-    session.audioName = randomUUID();
-    session._sendFrame({ event: { contentStart: { promptName: session.promptName, contentName: session.audioName, type: "AUDIO", interactive: true, role: "USER", audioInputConfiguration: { audioType: "SPEECH", encoding: "base64", mediaType: "audio/lpcm", sampleRateHertz: 16000, sampleSizeBits: 16, channelCount: 1 } } } });
-  });
-  socket.on("inject_text",  ({ text })      => { console.log(`[${socket.id}] inject: ${text.slice(0, 60)}`); session?.sendText(text); });
-  socket.on("end_session",  ()              => { console.log(`[${socket.id}] end_session`); session?.close(); session = null; });
-  socket.on("disconnect",   ()              => { console.log(`[${socket.id}] disconnected`); session?.close(); session = null; });
+  socket.on("start_session", safe(async (payload) => {
+    const startup = parseStartup(payload);
+    if (!startup) { socket.emit("error", { message: "Invalid startup" }); return; }
+    if (session) { session.close(); session = null; }
+    if (activeSessions.size >= MAX_SESSIONS) { socket.emit("error", { message: "Server busy, try again shortly" }); return; }
+    log(`start_session: ${startup.name}`);
+    const current = new GameSession(socket, startup);
+    session = current;
+    await current.open();
+    if (session === current) session = null;
+  }));
+
+  socket.on("audio_input",    safe((chunk) => session?.sendAudio(chunk)));
+  socket.on("start_speaking", safe(() => { /* audio block is already open */ }));
+  socket.on("stop_speaking",  safe(() => { log(`stop_speaking (${session?._micBytes ?? 0} mic bytes)`); session?.stopSpeaking(); }));
+  socket.on("inject_text",    safe((payload) => {
+    const text = clean(payload?.text, MAX_TEXT_CHARS);
+    if (!text) return;
+    log(`inject: ${text.slice(0, 60)}`);
+    session?.sendText(text);
+  }));
+  socket.on("end_session",    safe(() => { log("end_session"); session?.close(); session = null; }));
+  socket.on("disconnect",     safe(() => { log("disconnected"); session?.close(); session = null; }));
+});
+
+process.on("unhandledRejection", (err) => console.error("unhandledRejection:", err));
+
+// ECS sends SIGTERM on deploy: end Bedrock streams cleanly before exiting.
+process.on("SIGTERM", () => {
+  console.log("SIGTERM received, closing sessions");
+  for (const s of activeSessions) s.close();
+  io.close(() => process.exit(0));
+  setTimeout(() => process.exit(0), 3000).unref();
 });
 
 http.listen(PORT, () =>
-  console.log(`Pitch or Die server on :${PORT}  model=${MODEL_ID}  region=${REGION}`)
+  console.log(`Pitch or Die server on :${PORT}  model=${MODEL_ID}  region=${REGION}  web=${WEB_DIR ?? "none"}`)
 );
