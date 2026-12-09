@@ -44,9 +44,9 @@ The backend only needs to invoke the model with bidirectional streaming:
 
 Scope `Resource` to the model ARN once the model ID is known.
 
-## Verify audio streaming first
+## Reference
 
-The largest technical risk is reliable bidirectional audio with barge-in. Before building the game, run the AWS [speech-to-speech examples](https://docs.aws.amazon.com/nova/latest/nova2-userguide/sonic-code-examples.html) and confirm you can hold a spoken conversation and interrupt the model.
+The AWS [speech-to-speech examples](https://docs.aws.amazon.com/nova/latest/nova2-userguide/sonic-code-examples.html) show the event protocol this backend follows.
 
 ## Deploying to AWS
 

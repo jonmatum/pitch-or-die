@@ -179,6 +179,24 @@ AWS credentials must be available via the default provider chain. The server nee
 
 Push-to-talk needs microphone permission. Without voice, type a pitch and press Enter.
 
+## Deploy to your own AWS account
+
+Prerequisites: Node 20 or newer, Docker (CDK builds the server image), AWS credentials for the target account, and Nova 2.5 Sonic available to your account in us-east-1 (check the Bedrock console under Model access).
+
+```bash
+cd infra && npm ci
+npx cdk bootstrap                                   # once per account and region
+ALERT_EMAIL=you@example.com npx cdk deploy PitchOrDieStack
+```
+
+`ALERT_EMAIL` is optional and enables a monthly cost alert. The deploy prints `SiteUrl`; open it, hold SPACE and pitch.
+
+The stack is meant for us-east-1. Other regions need the CloudFront origin-facing prefix list ID set in `infra/src/stack.ts`, and a region where the model is available.
+
+Cost: the stack runs continuously, mostly the load balancer, one small Fargate task and WAF, roughly 30 to 50 USD a month before any model usage. To stop paying, run `npx cdk destroy`. The two S3 buckets are retained on destroy; empty and delete them by hand before deploying again, because their names are fixed per account.
+
+To deploy from GitHub Actions instead, follow [OIDC setup](docs/oidc-setup.md). The screenshots workflow and `scripts/screenshot.py` default to the original demo URL; pass your own `SiteUrl` when you run them.
+
 ## Documentation
 
 - [Game design](docs/game-design.md): rules, roles, tool schemas
