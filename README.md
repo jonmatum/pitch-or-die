@@ -4,7 +4,7 @@ One ridiculous idea. One ruthless investor. Sixty seconds to become a millionair
 
 A real-time voice game built for the AWS re:Invent 2026 Builder Hackathon. The player pitches a randomly generated, absurd startup to an AI investor. Midway through the negotiation, the audience (or a judge) triggers a market crisis, and the player must pivot on the spot or lose the funding.
 
-**Live demo:** https://dpf6c76babhxc.cloudfront.net
+**Live demo:** ~~https://dpf6c76babhxc.cloudfront.net~~ (offline: the hackathon environment has been torn down. See [Setup](docs/setup.md) to deploy your own.)
 
 ---
 
@@ -151,7 +151,7 @@ The socket accepts browser connections only from the page's own host. The server
 
 ## Generating screenshots
 
-Screenshots are generated automatically with Playwright against the live site:
+Screenshots are generated with Playwright. The default URL points to the original deployment, which is now offline, so pass `--url` for your own deployment or a local server:
 
 ```bash
 python3 scripts/screenshot.py
@@ -201,7 +201,7 @@ To deploy from GitHub Actions instead, follow [OIDC setup](docs/oidc-setup.md). 
 
 - [Game design](docs/game-design.md): rules, roles, tool schemas
 - [Architecture](docs/architecture.md): data flow and components
-- [Setup](docs/setup.md): AWS prerequisites, configuration, IAM, live deployment URL
+- [Setup](docs/setup.md): AWS prerequisites, configuration, IAM, deployment
 - [OIDC setup](docs/oidc-setup.md): GitHub Actions deploy role creation
 - [Submission checklist](docs/submission.md): Builder Center requirements and demo script
 - [Design system](DESIGN.md): retro arcade look, colors, components, sound
@@ -220,7 +220,7 @@ To deploy from GitHub Actions instead, follow [OIDC setup](docs/oidc-setup.md). 
 | Location | Caesars Forum, Content Hub, Forum 118-125, Builder Loft (Las Vegas) |
 | Platform | Amazon Bedrock |
 | Model | Amazon Nova 2.5 Sonic |
-| Live URL | https://dpf6c76babhxc.cloudfront.net |
+| Live URL | ~~https://dpf6c76babhxc.cloudfront.net~~ (offline, environment torn down) |
 | Submission | Project page on Builder Center with public repo link |
 
 ## License
