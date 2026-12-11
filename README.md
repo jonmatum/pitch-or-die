@@ -1,6 +1,6 @@
 # Pitch or Die: The Impossible Startup
 
-[![1st place: re:Invent 2026 Attendee Hackathon](https://img.shields.io/badge/re%3AInvent%202026%20Hackathon-1st%20place-FF9900?style=for-the-badge&logo=amazonwebservices&logoColor=white&labelColor=232F3E)](https://builder.aws.com/build/hackathons/627bf42b-70a1-3bee-acee-e74812dce512?tab=winners)
+[![Winner: re:Invent 2026 Attendee Hackathon](https://img.shields.io/badge/re%3AInvent%202026%20Hackathon-Winner-FF9900?style=for-the-badge&logo=amazonwebservices&logoColor=white&labelColor=232F3E)](https://builder.aws.com/build/hackathons/627bf42b-70a1-3bee-acee-e74812dce512?tab=winners)
 
 One ridiculous idea. One ruthless investor. Sixty seconds to become a millionaire.
 
@@ -14,9 +14,9 @@ A real-time voice game built for the AWS re:Invent 2026 Builder Hackathon. The p
 
 ## Winner
 
-Pitch or Die took 1st place at the [re:Invent Attendee Hackathon: Prompt and Circumstance](https://builder.aws.com/build/hackathons/627bf42b-70a1-3bee-acee-e74812dce512?tab=winners) (December 1, 2026, 50 participants).
+Pitch or Die was the winner of the [re:Invent Attendee Hackathon: Prompt and Circumstance](https://builder.aws.com/build/hackathons/627bf42b-70a1-3bee-acee-e74812dce512?tab=winners) (December 1, 2026, 50 participants).
 
-[![Builder Center winners page showing Pitch or Die in 1st place](docs/awards/hackathon-winner.png)](https://builder.aws.com/build/hackathons/627bf42b-70a1-3bee-acee-e74812dce512?tab=winners)
+[![Builder Center winners page showing Pitch or Die as the winner](docs/awards/hackathon-winner.png)](https://builder.aws.com/build/hackathons/627bf42b-70a1-3bee-acee-e74812dce512?tab=winners)
 
 ## Screenshots
 
@@ -230,7 +230,7 @@ To deploy from GitHub Actions instead, follow [OIDC setup](docs/oidc-setup.md). 
 | Location | Caesars Forum, Content Hub, Forum 118-125, Builder Loft (Las Vegas) |
 | Platform | Amazon Bedrock |
 | Model | Amazon Nova 2.5 Sonic |
-| Result | [1st place](https://builder.aws.com/build/hackathons/627bf42b-70a1-3bee-acee-e74812dce512?tab=winners) |
+| Result | [Winner](https://builder.aws.com/build/hackathons/627bf42b-70a1-3bee-acee-e74812dce512?tab=winners) |
 | Live URL | ~~https://dpf6c76babhxc.cloudfront.net~~ (offline, environment torn down) |
 | Submission | Project page on Builder Center with public repo link |
 
