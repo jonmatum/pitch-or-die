@@ -6,6 +6,8 @@ A real-time voice game built for the AWS re:Invent 2026 Builder Hackathon. The p
 
 **Live demo:** ~~https://dpf6c76babhxc.cloudfront.net~~ (offline: the hackathon environment has been torn down. See [Setup](docs/setup.md) to deploy your own.)
 
+**Static demo (illustration only):** https://jonmatum.github.io/pitch-or-die/ runs the frontend in demo mode on GitHub Pages. The investor is scripted, and no AI model, voice streaming or AWS backend is involved.
+
 ---
 
 ## Screenshots

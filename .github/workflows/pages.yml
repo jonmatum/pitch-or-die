@@ -1,0 +1,76 @@
+# Publishes a static, illustration-only build of the web frontend to GitHub Pages.
+# The page is forced into demo mode (scripted mock investor). No AWS backend,
+# no Bedrock model and no voice streaming run on this site.
+
+name: pages
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "web/**"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: build demo site
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Assemble demo build
+        run: |
+          set -euo pipefail
+          mkdir -p _site
+          cp -R web/. _site/
+          python3 - <<'PY'
+          from pathlib import Path
+
+          path = Path("_site/index.html")
+          html = path.read_text()
+
+          mode = '<script>window.__SONIC_MODE = "mock";</script>\n  '
+          entry = '<script type="module" src="js/main.js"></script>'
+          notice = (
+              '<div class="demo-notice" role="note">'
+              "<strong>FOR ILLUSTRATION ONLY.</strong> "
+              "This is a static demo of Pitch or Die. The investor is scripted: "
+              "no AI model, voice streaming or AWS backend runs on this page, "
+              "and nothing you type leaves your browser. All money is fictional. "
+              '<a href="https://github.com/jonmatum/pitch-or-die">See the repository</a> '
+              "to deploy the full Nova 2.5 Sonic version."
+              "</div>\n  "
+          )
+
+          assert entry in html and "<body>" in html, "index.html markers not found"
+          html = html.replace(entry, mode + entry, 1)
+          html = html.replace("<body>\n  ", "<body>\n  " + notice, 1)
+          path.write_text(html)
+          PY
+          touch _site/.nojekyll
+
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy:
+    name: deploy to github pages
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
