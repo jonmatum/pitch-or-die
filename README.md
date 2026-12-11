@@ -14,9 +14,9 @@ A real-time voice game built for the AWS re:Invent 2026 Builder Hackathon. The p
 
 ## Winner
 
-Pitch or Die was the winner of the [re:Invent Attendee Hackathon: Prompt and Circumstance](https://builder.aws.com/build/hackathons/627bf42b-70a1-3bee-acee-e74812dce512?tab=winners) (December 1, 2026, 50 participants).
+Pitch or Die was one of the three winners of the [re:Invent Attendee Hackathon: Prompt and Circumstance](https://builder.aws.com/build/hackathons/627bf42b-70a1-3bee-acee-e74812dce512?tab=winners) (December 1, 2026, 50 participants).
 
-[![Builder Center winners page showing Pitch or Die as the winner](docs/awards/hackathon-winner.png)](https://builder.aws.com/build/hackathons/627bf42b-70a1-3bee-acee-e74812dce512?tab=winners)
+[![Builder Center winners page showing Pitch or Die among the winners](docs/awards/hackathon-winner.png)](https://builder.aws.com/build/hackathons/627bf42b-70a1-3bee-acee-e74812dce512?tab=winners)
 
 ## Screenshots
 
